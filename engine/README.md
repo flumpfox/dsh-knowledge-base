@@ -2,7 +2,8 @@
 
 Russian translation: [README.ru.md](README.ru.md).
 
-Confluence → markdown knowledge base with provenance. This is the CLI half: the DSH plugin
+Confluence (HTML export or REST API) and Jira (REST API 2 with JQL) → markdown knowledge base with
+provenance. This is the CLI half: the DSH plugin
 (`../plugin`) drives it, the skill (`../skill`) wraps it for `~/.dsh/skills`, and both read the
 same corpus layout.
 
@@ -12,9 +13,10 @@ so every article carries where it came from, when it changed, and whether it is 
 ```
 engine/
   kb.py                  the CLI (stdlib only, no dependencies)
-  tests/run_tests.py     17 end-to-end cases
+  tests/run_tests.py     30 end-to-end cases
   tests/make_fixture.py  synthetic exports (incl. a ':' attachment and duplicate ids)
   tests/mock_confluence.py  Confluence 8.x REST mock (Bearer/Basic, paging, CQL, delay)
+  tests/mock_jira.py     Jira REST API 2 mock (JQL subset, paging, rendered fields, truncated download)
 ```
 
 ## Commands
@@ -23,10 +25,10 @@ engine/
 kb.py [--version]
 kb.py [--kb DIR] import  --zip FILE [--base-url URL] [--spaces KEYS] [--progress] [--dry-run]
 kb.py [--kb DIR] inspect --zip FILE [--json]
-kb.py [--kb DIR] fetch   --url URL (--token T | --user U --password P) [--spaces KEYS]
-                         [--space-type global|personal|all] [--since YYYY-MM-DD]
-                         [--no-attachments] [--save-zip FILE] [--list-spaces]
-                         [--progress] [--insecure] [--dry-run]
+kb.py [--kb DIR] fetch   --url URL (--token T | --user U --password P) [--kind confluence|jira]
+                         [--jql JQL] [--spaces KEYS] [--space-type global|personal|all]
+                         [--since YYYY-MM-DD] [--no-attachments] [--save-zip FILE] [--list-spaces]
+                         [--progress] [--cancel-file FILE] [--insecure] [--dry-run]
 kb.py [--kb DIR] index | search "terms" [-n N] [--space S] [--status S] | get ID
                  | audit [--months N] [--json] | stats
                  | pack --out FILE [--meta FILE] [--progress] [--json]
@@ -49,11 +51,21 @@ kb.py [--kb DIR] index | search "terms" [-n N] [--space S] [--status S] | get ID
   ordinary importer on it — so an API import and a file import into the same base diff against
   each other. `body.view` is Confluence's own rendered HTML, so macro handling matches the zip
   path. Requests are sequential with exponential backoff on 429/5xx.
+- **`fetch --kind jira`** walks one JQL query (`/rest/api/2/search`, 50 issues per request, with
+  `expand=renderedFields`), spools the listing to `raw/jira-<stamp>-<pid>.jsonl` and writes each
+  issue as an article straight into the base — there is no export zip and no `raw/` left behind. The
+  issue key is the article id, the project is the space, and links between issues become local links
+  when the target is in the same run. `--jql` adds the conditions, `--spaces` names projects, and an
+  unscoped query is `created >= "1970-01-01"` because Jira's period parser refuses five-digit
+  periods. An empty full query is an error (it would tombstone the base); an empty `--since` window
+  is a success with zeros. `JIRA_TOKEN` / `JIRA_PASSWORD` (or the `CONFLUENCE_*` names) carry the
+  credentials.
 - **`--progress`** (import and fetch) prints `PROGRESS <done>/<total> <space>` on stderr, one
   line per page; `total` is the archive page count or the summed `totalSize` of the CQL page
   search. Confluence Server omits `totalSize` on the plain `/rest/api/content` listing, so `fetch`
   asks `/rest/api/content/search` for the count and keeps the plain listing only as a fallback.
-  The DSH settings page parses exactly this format.
+  `PHASE listing|writing|indexing` marks the stage of a long run, and the DSH settings page shows it
+  next to the bar. The page parses exactly these formats.
 - **`pack`** writes a portable archive of one base: articles, `MANIFEST.jsonl`, `kb.sqlite`, attachments, and `knowledge-base.json` with `"format": "dsh-knowledge-base-base"` and the public source metadata passed by `--meta` (name, base URL, spaces; never credentials). `raw/` and the old `connection.json` are left out. `--progress` prints `PACK <done>/<total>` in bytes on stderr.
 - **`unpack`** validates and restores such an archive; `--check` validates without writing. Archives carrying the earlier `confluence-kb.json` / `dsh-confluence-kb-base` marker are still accepted, and unpacking refuses path traversal, a foreign format and a missing marker.
 
@@ -65,14 +77,17 @@ kb.py [--kb DIR] index | search "terms" [-n N] [--space S] [--status S] | get ID
   MANIFEST.jsonl               one row per page: id, hash, dates, signals
   kb.sqlite                    FTS5 index (derived: delete freely, rebuilt on demand)
   <space>/<title-slug>--<id>.md
-  attachments/<pageId>/...
+  attachments/<pageId>/...      a Jira attachment lives under attachments/<KEY>/
+  raw/api-<stamp>.zip          a Confluence pull keeps the export it imported from
   raw/<stamp>-<ziphash>/       extracted export the import came from
+  raw/jira-<stamp>-<pid>.jsonl the Jira listing while a run is going; removed when it ends
+  .cancel                      stop request: written by the host, removed by the engine
 ```
 
 Article frontmatter:
 
 ```yaml
-id: 101                     # Confluence page id (stable across renames)
+id: 101                     # Confluence page id, or a Jira issue key (stable across renames)
 title: Настройка Patroni в двух ЦОД
 space: DBA
 source_url: https://confluence.../pages/viewpage.action?pageId=101
@@ -120,8 +135,11 @@ review_after: 2025-09-10    # source date + 6 months, not import date + 6 months
 python engine\tests\run_tests.py
 ```
 
-17 cases against synthetic exports and a Confluence mock: parsing, noise removal, macros, tables,
+30 cases against synthetic exports and two mocks: parsing, noise removal, macros, tables,
 idempotent reimport, annotation survival, changed/dropped pages, search, audit, legacy export
-without `ajs-*` metadata, windows-1251, the REST mock (Bearer and Basic, paging, CQL, attachments),
-`--progress` on both paths, `inspect` and its error codes, `--spaces` narrowing, portable file
-names, duplicate page ids, and the skill copy staying identical to this file.
+without `ajs-*` metadata, windows-1251, the Confluence REST mock (Bearer and Basic, paging, CQL,
+attachments), the Jira mock (projects, JQL, incremental pass, a refused query, a truncated download,
+`--no-attachments`, `--dry-run`, paging), `--progress` and `PHASE` on both paths, `inspect` and its
+error codes, `--spaces` narrowing, portable file names, duplicate page ids, a rename that keeps the
+frontmatter, a cancelled stream, a revived tombstone, a pending stop request, and the skill copy
+staying identical to this file.

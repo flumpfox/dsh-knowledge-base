@@ -19,8 +19,12 @@ window.__ModuleLoader__.load({
 
     const NS = 'knowledge-base'
     const API = '/x-knowledge-base'
+    const KINDS = ['confluence', 'jira']
     const SOURCES = ['api', 'file']
     const AUTH_MODES = ['bearer', 'basic']
+    // The stages the engine announces; a bar that reached its total while the
+    // engine still writes articles is the difference between "working" and "hung".
+    const PHASES = ['listing', 'writing', 'indexing']
     const LANGUAGES = ['en', 'ru']
     const NOTICE_MS = 9000
 
@@ -229,10 +233,12 @@ window.__ModuleLoader__.load({
       // selected source
       const [state, setState] = React.useState(null)
       const [name, setName] = React.useState('')
+      const [type, setType] = React.useState('confluence')
       const [source, setSource] = React.useState('api')
       const [auth, setAuth] = React.useState('bearer')
       const [baseUrl, setBaseUrl] = React.useState('')
       const [filePath, setFilePath] = React.useState('')
+      const [jql, setJql] = React.useState('')
       const [token, setToken] = React.useState('')
       const [user, setUser] = React.useState('')
       const [password, setPassword] = React.useState('')
@@ -245,6 +251,9 @@ window.__ModuleLoader__.load({
       const [job, setJob] = React.useState(null)
       const [busy, setBusy] = React.useState('')
       const [notice, setNotice] = React.useState(null)
+      // The answer of the connection check, shown next to the button that asked:
+      // a message at the top of the page is too far from the action to explain it.
+      const [checkResult, setCheckResult] = React.useState(null)
       const [announce, setAnnounce] = React.useState('')
       const [clock, setClock] = React.useState(() => Date.now())
       const [loaded, setLoaded] = React.useState(false)
@@ -271,6 +280,7 @@ window.__ModuleLoader__.load({
         filter: React.useId(), incremental: React.useId(), full: React.useId(),
         source: React.useId(), title: React.useId(), auth: React.useId(),
         user: React.useId(), password: React.useId(), name: React.useId(),
+        kind: React.useId(), jql: React.useId(),
         pick: React.useId(), importPath: React.useId(),
         exportTitle: React.useId(), exportDir: React.useId(), exportName: React.useId(),
         createTitle: React.useId(), createName: React.useId(), createId: React.useId(),
@@ -281,11 +291,14 @@ window.__ModuleLoader__.load({
 
       const applySource = React.useCallback(data => {
         setState(data)
+        setCheckResult(null)
         setName(data.name || '')
+        setType(KINDS.includes(data.type) ? data.type : 'confluence')
         setSource(SOURCES.includes(data.source) ? data.source : 'api')
         setAuth(AUTH_MODES.includes(data.auth) ? data.auth : 'bearer')
         setBaseUrl(data.baseUrl || '')
         setFilePath(data.filePath || '')
+        setJql(data.jql || '')
         setUser(data.basicUser || '')
         setPassword('')
         setToken('')
@@ -321,12 +334,38 @@ window.__ModuleLoader__.load({
         }
       }, [])
 
+      /**
+       * The containers of one source's server: spaces for Confluence, projects
+       * for Jira.
+       *
+       * This list belongs to the source, not to the page: two sources are two
+       * servers, and showing the previous one's spaces next to a new server is
+       * how a selection from one wiki ends up saved into another. It is loaded
+       * from the saved credentials so switching back does not require pressing
+       * "Check connection" again; without credentials or with an unreachable
+       * server the list stays empty and the hint under the picker explains it.
+       */
+      const containersFor = React.useRef('')
+      const loadContainers = React.useCallback(async id => {
+        if (!id) return
+        containersFor.current = id
+        try {
+          const data = await call(`/sources/${encodeURIComponent(id)}/spaces`)
+          if (containersFor.current !== id) return
+          setSpaces(Array.isArray(data.spaces) ? data.spaces : [])
+        } catch {
+          if (containersFor.current !== id) return
+          setSpaces([])
+        }
+      }, [])
+
       const loadSource = React.useCallback(async (id) => {
         if (!id) return
         applySource(await call(`/sources/${encodeURIComponent(id)}/state`))
         setExportOpen(false)
         await loadExportInfo(id)
-      }, [applySource, loadExportInfo])
+        void loadContainers(id)
+      }, [applySource, loadExportInfo, loadContainers])
 
       const boot = React.useCallback(async () => {
         try {
@@ -431,10 +470,12 @@ window.__ModuleLoader__.load({
 
       const payload = () => ({
         name,
-        source,
+        type,
+        source: type === 'jira' ? 'api' : source,
         auth,
         baseUrl,
         filePath,
+        jql,
         spaces: selected,
         spacesAll,
         incrementalDays,
@@ -479,25 +520,37 @@ window.__ModuleLoader__.load({
       })
 
       const checkSource = () => run('check', async () => {
-        const data = await call(`${sourcePath}/test`, {
-          method: 'POST',
-          body: JSON.stringify(source === 'api'
-            ? { source, auth, baseUrl, token, user, password }
-            : { source, filePath }),
-        })
-        setSpaces(data.spaces || [])
-        setNotice({
-          tone: 'ok',
-          text: source === 'api'
-            ? (data.identity?.username
-              ? t('test.connectionOkAs', { user: data.identity.username, count: (data.spaces || []).length })
-              : t('test.connectionOk', { count: (data.spaces || []).length }))
-            : ((data.spaces || []).length
-              ? t('test.fileOk', {
-                pages: data.pages, spaces: (data.spaces || []).length, size: formatBytes(data.bytes, t) || '—',
-              })
-              : t('test.fileOkNoSpaces', { pages: data.pages, size: formatBytes(data.bytes, t) || '—' })),
-        })
+        const remote = type === 'jira' || source === 'api'
+        setCheckResult(null)
+        try {
+          // Only what the user typed travels. A stored secret is not in the form,
+          // so its field is empty, and sending "" would read as "nothing saved".
+          const body = remote
+            ? { source: 'api', type, auth, baseUrl, jql }
+            : { source, type, filePath }
+          if (remote) {
+            if (token.trim()) body.token = token.trim()
+            if (user.trim()) body.user = user.trim()
+            if (password) body.password = password
+          }
+          const data = await call(`${sourcePath}/test`, { method: 'POST', body: JSON.stringify(body) })
+          setSpaces(data.spaces || [])
+          setCheckResult({
+            tone: 'ok',
+            text: remote
+              ? (data.identity?.username
+                ? t('test.connectionOkAs', { user: data.identity.username, count: (data.spaces || []).length })
+                : t('test.connectionOk', { count: (data.spaces || []).length }))
+              : ((data.spaces || []).length
+                ? t('test.fileOk', {
+                  pages: data.pages, spaces: (data.spaces || []).length, size: formatBytes(data.bytes, t) || '—',
+                })
+                : t('test.fileOkNoSpaces', { pages: data.pages, size: formatBytes(data.bytes, t) || '—' })),
+          })
+        } catch (error) {
+          // The answer belongs under the button that asked the question.
+          setCheckResult({ tone: 'error', ...translateError(t, error) })
+        }
       })
 
       const startImport = full => run('import', async () => {
@@ -657,6 +710,10 @@ window.__ModuleLoader__.load({
 
       const selectSource = id => {
         setSelectedId(id)
+        // The picker belongs to the source that was selected a moment ago.
+        setSpaces([])
+        setFilter('')
+        setCheckResult(null)
         setNotice(null)
         setConfirmAction('')
         void run('select', () => loadSource(id))
@@ -803,30 +860,46 @@ window.__ModuleLoader__.load({
         count: state.articleCount ?? 0,
       })
       const selectedTotal = new Set(selected).size
+      // A Jira source is always a server source: its articles come from the API.
+      const remote = type === 'jira' || source === 'api'
+      const kindLocked = Boolean(state.kindLocked)
       const savedCredential = auth === 'bearer' ? Boolean(state.tokenConfigured) : Boolean(state.basicConfigured)
-      const canCheck = source === 'api'
+      // Jira needs a scope of its own: a project selection or a query.
+      const scoped = type === 'jira'
+        ? (spacesAll || selectedTotal > 0 || Boolean(jql.trim()))
+        : (spacesAll || selectedTotal > 0 || spaces.length === 0)
+      const canCheck = remote
         ? Boolean(baseUrl.trim()) && (savedCredential || (auth === 'bearer' ? Boolean(token.trim()) : Boolean(user.trim() && password)))
         : Boolean(filePath.trim())
-      const canImport = running ? false : (source === 'api'
-        ? Boolean(baseUrl.trim()) && savedCredential && (spacesAll || selectedTotal > 0 || spaces.length === 0)
-        : Boolean(filePath.trim()) && (spacesAll || selectedTotal > 0 || spaces.length === 0))
+      // Why the check button is disabled, said where the button is.
+      const cannotCheckBy = canCheck ? ''
+        : remote
+          ? (!baseUrl.trim() ? 'error.url.empty'
+            : (auth === 'bearer' ? 'error.tokenMissing' : 'error.basicMissing'))
+          : 'error.filePathMissing'
+      const canImport = running ? false : (remote
+        ? Boolean(baseUrl.trim()) && savedCredential && scoped
+        : Boolean(filePath.trim()) && scoped)
       const blockedBy = canImport || running ? ''
-        : source === 'api'
+        : remote
           ? (!baseUrl.trim() ? 'error.url.empty'
             : !savedCredential ? (auth === 'bearer' ? 'error.tokenMissing' : 'error.basicMissing')
-              : 'error.noSpaces')
+              : type === 'jira' ? 'error.noScope' : 'error.noSpaces')
           : !filePath.trim() ? 'error.filePathMissing' : 'error.noSpaces'
 
       const progress = job?.progress || { done: 0, total: 0, space: '', percent: null }
       const jobLabel = !job || job.state === 'idle'
         ? t('job.idle')
         : job.state === 'running'
-          ? (progress.total > 0
-            ? t('job.running', { done: progress.done, total: progress.total })
-            : t('job.runningUnknown', { done: progress.done }))
+          ? (job.cancelling
+            ? t('job.stopping')
+            : (progress.total > 0
+              ? t('job.running', { done: progress.done, total: progress.total })
+              : t('job.runningUnknown', { done: progress.done })))
           : job.state === 'done' ? t('job.done')
             : job.state === 'cancelled' ? t('job.cancelled') : t('job.failed')
       const errorText = job?.error ? translateError(t, job.error) : null
+      const phaseLabel = running && PHASES.includes(job?.phase) ? t(`phase.${job.phase}`) : ''
       const taskView = (() => {
         if (!job?.task) return null
         if (job.task.state === 'created') return { tone: 'ok', text: t('task.created') }
@@ -872,7 +945,8 @@ window.__ModuleLoader__.load({
             disabled: Boolean(busy) || running,
             onChange: event => selectSource(event.target.value),
           }, list.map(row => h('option', { key: row.id, value: row.id },
-            `${row.name} · ${t(`source.${row.source}`)} · ${t('sources.articles', { count: row.articleCount })}`
+            `${row.name} · ${t(`type.${row.type || 'confluence'}`)} · ${t(`source.${row.source}`)} · `
+            + `${t('sources.articles', { count: row.articleCount })}`
             + (row.id === defaultId ? ` · ${t('sources.defaultBadge')}` : '')))),
           h('div', { className: 'ckb-meta' },
             h('span', { className: 'ckb-key', title: state.root }, state.id),
@@ -923,19 +997,45 @@ window.__ModuleLoader__.load({
             })),
 
           h('fieldset', { className: 'ckb-block', style: { border: 0, padding: 0, margin: 0 } },
+            h('legend', { className: 'ckb-title', style: { padding: 0 } }, t('type.legend')),
+            h('div', { className: 'ckb-choices' },
+              KINDS.map(value => h('label', { key: value, className: 'ckb-choice', htmlFor: `${ids.kind}-${value}` },
+                h('input', {
+                  id: `${ids.kind}-${value}`, type: 'radio', name: ids.kind, value,
+                  checked: type === value, disabled: running || Boolean(busy) || kindLocked,
+                  onChange: () => {
+                    setType(value)
+                    if (value === 'jira') setSource('api')
+                    // Containers and ids belong to the kind: a Confluence space key
+                    // is not a Jira project key, so nothing carries over.
+                    setSpaces([])
+                    setSelected([])
+                    setFilter('')
+                    setCheckResult(null)
+                  },
+                }),
+                t(`type.${value}`)))),
+            h('p', { className: 'ckb-hint' },
+              (kindLocked ? `${t('type.locked')} ` : '')
+              + t(type === 'jira' ? 'type.jiraHint' : 'type.confluenceHint'))),
+
+          type === 'jira' ? null : h('fieldset', { className: 'ckb-block', style: { border: 0, padding: 0, margin: 0 } },
             h('legend', { className: 'ckb-title', style: { padding: 0 } }, t('source.legend')),
             h('div', { className: 'ckb-choices' },
               SOURCES.map(value => h('label', { key: value, className: 'ckb-choice', htmlFor: `${ids.source}-${value}` },
                 h('input', {
                   id: `${ids.source}-${value}`, type: 'radio', name: ids.source, value,
                   checked: source === value, disabled: running || Boolean(busy),
-                  onChange: () => setSource(value),
+                  onChange: () => {
+                    setSource(value)
+                    setCheckResult(null)
+                  },
                 }),
                 t(`source.${value}`)))),
             h('p', { className: 'ckb-hint' }, t(source === 'api' ? 'source.apiHint' : 'source.fileHint'))),
 
           h('div', { className: 'ckb-panel' },
-            source === 'api' ? [
+            remote ? [
               h(Field, {
                 key: 'url',
                 id: ids.baseUrl,
@@ -950,7 +1050,13 @@ window.__ModuleLoader__.load({
                 autoComplete: 'off', spellCheck: false, disabled: running,
                 readOnly: Boolean(state.urlLocked),
                 'aria-describedby': `${ids.baseUrl}-hint`,
-                onChange: event => setBaseUrl(event.target.value),
+                onChange: event => {
+                  setBaseUrl(event.target.value)
+                  // A different address is a different server: its spaces or
+                  // projects are not the ones on screen.
+                  if (spaces.length) setSpaces([])
+                  setCheckResult(null)
+                },
               })),
               h('fieldset', { key: 'auth', className: 'ckb-field', style: { border: 0, margin: 0 } },
                 h('legend', { className: 'ckb-label', style: { padding: 0 } }, t('auth.legend')),
@@ -959,7 +1065,10 @@ window.__ModuleLoader__.load({
                     h('input', {
                       id: `${ids.auth}-${mode}`, type: 'radio', name: ids.auth, value: mode,
                       checked: auth === mode, disabled: running || Boolean(busy),
-                      onChange: () => setAuth(mode),
+                      onChange: () => {
+                        setAuth(mode)
+                        setCheckResult(null)
+                      },
                     }),
                     t(`auth.${mode}`)))),
                 h('p', { className: 'ckb-hint' }, t(auth === 'bearer' ? 'auth.bearerHint' : 'auth.basicHint'))),
@@ -973,7 +1082,10 @@ window.__ModuleLoader__.load({
                       placeholder: state.tokenConfigured ? t('field.tokenStored') : t('field.tokenEmpty'),
                       disabled: running || busy === 'credential' || state.credentialsAvailable === false,
                       'aria-describedby': `${ids.token}-hint`,
-                      onChange: event => setToken(event.target.value),
+                      onChange: event => {
+                        setToken(event.target.value)
+                        setCheckResult(null)
+                      },
                     }),
                     h('button', {
                       type: 'button', className: 'ckb-btn', onClick: saveCredential,
@@ -992,7 +1104,10 @@ window.__ModuleLoader__.load({
                       placeholder: state.basicUser || t('field.userPlaceholder'),
                       disabled: running || busy === 'credential' || state.credentialsAvailable === false,
                       'aria-describedby': `${ids.user}-hint`,
-                      onChange: event => setUser(event.target.value),
+                      onChange: event => {
+                        setUser(event.target.value)
+                        setCheckResult(null)
+                      },
                     }),
                     h('input', {
                       id: ids.password, className: 'ckb-input ckb-grow', type: 'password',
@@ -1000,7 +1115,10 @@ window.__ModuleLoader__.load({
                       placeholder: state.basicConfigured ? t('field.passwordStored') : t('field.password'),
                       disabled: running || busy === 'credential' || state.credentialsAvailable === false,
                       'aria-label': t('field.password'),
-                      onChange: event => setPassword(event.target.value),
+                      onChange: event => {
+                        setPassword(event.target.value)
+                        setCheckResult(null)
+                      },
                     }),
                     h('button', {
                       type: 'button', className: 'ckb-btn', onClick: saveCredential,
@@ -1011,7 +1129,16 @@ window.__ModuleLoader__.load({
                       type: 'button', className: 'ckb-btn', 'data-kind': 'quiet', onClick: deleteCredential,
                       disabled: running || busy === 'credential' || !state.basicConfigured || state.credentialsAvailable === false,
                     }, t('action.deleteCredentials'))),
-                  state.credentialsAvailable === false ? t('error.credentials') : null)
+                  state.credentialsAvailable === false ? t('error.credentials') : null),
+              type === 'jira'
+                ? h(Field, { key: 'jql', id: ids.jql, label: t('field.jql'), hint: t('field.jqlHint') },
+                  h('input', {
+                    id: ids.jql, className: 'ckb-input', type: 'text', value: jql,
+                    placeholder: t('field.jqlPlaceholder'), autoComplete: 'off', spellCheck: false,
+                    disabled: running, 'aria-describedby': `${ids.jql}-hint`,
+                    onChange: event => setJql(event.target.value),
+                  }))
+                : null
             ] : [
               h(Field, { key: 'file', id: ids.filePath, label: t('field.filePath'), hint: t('field.filePathHint') },
                 h('input', {
@@ -1019,7 +1146,13 @@ window.__ModuleLoader__.load({
                   placeholder: t('field.filePathPlaceholder'),
                   autoComplete: 'off', spellCheck: false, disabled: running,
                   'aria-describedby': `${ids.filePath}-hint`,
-                  onChange: event => setFilePath(event.target.value),
+                  onChange: event => {
+                    setFilePath(event.target.value)
+                    // Another archive carries other spaces; the checked list is
+                    // about the file that was inspected, not this one.
+                    if (spaces.length) setSpaces([])
+                    setCheckResult(null)
+                  },
                 }))
             ]),
 
@@ -1027,16 +1160,29 @@ window.__ModuleLoader__.load({
             h('button', {
               type: 'button', className: 'ckb-btn', disabled: Boolean(busy) || running || !canCheck,
               onClick: checkSource,
-            }, source === 'api' ? t('action.checkConnection') : t('action.checkFile')),
+            }, remote ? t('action.checkConnection') : t('action.checkFile')),
             h('button', {
               type: 'button', className: 'ckb-btn', disabled: Boolean(busy) || running,
               onClick: saveSettings,
-            }, t('action.save')))),
+            }, t('action.save'))),
+
+          // The answer stands under the button that asked for it: success, a
+          // refusal, or the reason the button is disabled at all.
+          checkResult
+            ? h('div', {
+              className: 'ckb-status',
+              'data-tone': checkResult.tone,
+              role: checkResult.tone === 'error' ? 'alert' : 'status',
+              'aria-live': 'polite',
+            },
+            h('span', null, checkResult.text),
+            checkResult.detail ? h('span', { className: 'ckb-detail' }, checkResult.detail) : null)
+            : (cannotCheckBy ? h('p', { className: 'ckb-hint' }, t(cannotCheckBy)) : null)),
 
         // ---- spaces -------------------------------------------------------
         h('div', { className: 'ckb-block' },
           h('div', { className: 'ckb-inline' },
-            h('h3', { className: 'ckb-title' }, t('spaces.title')),
+            h('h3', { className: 'ckb-title' }, t(type === 'jira' ? 'spaces.titleJira' : 'spaces.title')),
             h('span', { className: 'ckb-count' }, spaces.length
               ? t('spaces.selected', { selected: selectedTotal, total: spaces.length })
               : t('spaces.selectedOnly', { selected: selectedTotal }))),
@@ -1045,9 +1191,11 @@ window.__ModuleLoader__.load({
               type: 'checkbox', checked: spacesAll, disabled: running,
               onChange: event => setSpacesAll(event.target.checked),
             }),
-            t('spaces.all')),
-          spacesAll ? h('p', { className: 'ckb-hint' }, t('spaces.allHint')) : null,
-          source === 'file' && spaces.length === 0
+            t(type === 'jira' ? 'spaces.allJira' : 'spaces.all')),
+          spacesAll
+            ? h('p', { className: 'ckb-hint' }, t(type === 'jira' ? 'spaces.allHintJira' : 'spaces.allHint'))
+            : null,
+          !remote && spaces.length === 0
             ? h('p', { className: 'ckb-hint' }, t('spaces.fileAllHint'))
             : null,
 
@@ -1070,7 +1218,7 @@ window.__ModuleLoader__.load({
             }, t('spaces.clear'))),
 
           spaces.length === 0
-            ? (source === 'file' ? null : h('p', { className: 'ckb-hint' }, t('spaces.emptyBoth')))
+            ? (!remote ? null : h('p', { className: 'ckb-hint' }, t(type === 'jira' ? 'spaces.emptyJira' : 'spaces.emptyBoth')))
             : filtered.length === 0
               ? h('p', { className: 'ckb-hint' }, t('spaces.filteredEmpty'))
               : h(SpaceList, {
@@ -1087,7 +1235,7 @@ window.__ModuleLoader__.load({
         h('div', { className: 'ckb-block' },
           h('h3', { className: 'ckb-title' }, t('schedule.title')),
           h('p', { className: 'ckb-hint' }, t('schedule.hint')),
-          source === 'file' ? h('p', { className: 'ckb-hint' }, t('schedule.fileHint')) : null,
+          !remote ? h('p', { className: 'ckb-hint' }, t('schedule.fileHint')) : null,
           h('div', { className: 'ckb-row' },
             h('label', { className: 'ckb-choice', htmlFor: ids.incremental }, t('schedule.incremental')),
             h('input', {
@@ -1115,13 +1263,13 @@ window.__ModuleLoader__.load({
               type: 'button', className: 'ckb-btn', 'data-kind': 'primary',
               disabled: !canImport || Boolean(busy),
               onClick: () => startImport(false),
-            }, source === 'file' ? t('action.importFile') : t('action.importIncremental')),
-            source === 'file'
-              ? null
-              : h('button', {
+            }, remote ? t('action.importIncremental') : t('action.importFile')),
+            remote
+              ? h('button', {
                 type: 'button', className: 'ckb-btn',
                 disabled: !canImport || Boolean(busy), onClick: () => startImport(true),
-              }, t('action.importFull')),
+              }, t('action.importFull'))
+              : null,
             running
               ? h('button', {
                 ref: stopRef,
@@ -1132,6 +1280,7 @@ window.__ModuleLoader__.load({
 
           h('div', { className: 'ckb-progress-head' },
             h('span', { className: 'ckb-progress-num' }, jobLabel),
+            phaseLabel ? h('span', { className: 'ckb-hint' }, phaseLabel) : null,
             running && progress.space
               ? h('span', { className: 'ckb-hint' }, t('job.space', { space: progress.space }))
               : null,

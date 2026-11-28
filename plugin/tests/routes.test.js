@@ -22,6 +22,7 @@ const PLUGIN = resolve(HERE, '..')
 const REPO = resolve(PLUGIN, '..')
 const ENGINE = join(REPO, 'engine', 'kb.py')
 const MOCK = join(REPO, 'engine', 'tests', 'mock_confluence.py')
+const JIRA_MOCK = join(REPO, 'engine', 'tests', 'mock_jira.py')
 const FIXTURE = join(REPO, 'engine', 'tests', 'make_fixture.py')
 
 const PYTHON = process.env.KB_PYTHON || findPython()
@@ -46,11 +47,23 @@ let work
 let fixture
 let mock
 let mockUrl
+let jiraMock
+let jiraUrl
 const bodies = []
 
 /** Start the Confluence mock with extra arguments and return its base URL. */
 async function startMock(extra = []) {
   const proc = spawn(PYTHON, [MOCK, '--port', '0', ...extra], { stdio: ['ignore', 'pipe', 'ignore'] })
+  const first = await new Promise(done => proc.stdout.once('data', chunk => done(String(chunk))))
+  return {
+    url: `http://127.0.0.1:${/PORT=(\d+)/.exec(first)[1]}`,
+    stop: () => proc.kill(),
+  }
+}
+
+/** The same for the Jira mock, which serves API 2 and refuses JQL it cannot honour. */
+async function startJiraMock(extra = []) {
+  const proc = spawn(PYTHON, [JIRA_MOCK, '--port', '0', ...extra], { stdio: ['ignore', 'pipe', 'ignore'] })
   const first = await new Promise(done => proc.stdout.once('data', chunk => done(String(chunk))))
   return {
     url: `http://127.0.0.1:${/PORT=(\d+)/.exec(first)[1]}`,
@@ -199,10 +212,13 @@ before(async () => {
 
   mock = await startMock(['--delay', '0.25'])
   mockUrl = mock.url
+  jiraMock = await startJiraMock()
+  jiraUrl = jiraMock.url
 })
 
 after(async () => {
   mock?.stop()
+  jiraMock?.stop()
   if (work) rmSync(work, { recursive: true, force: true })
 })
 
@@ -1043,19 +1059,23 @@ test('every locale key the Host emits exists in both dictionaries', () => {
   // returns error codes instead of prose; every one of those names a key here.
   const hostKeys = [
     'error.crossOrigin', 'error.internal', 'error.notFound', 'error.credentials',
-    'error.tokenMissing', 'error.noSpaces', 'error.filePathMissing', 'error.fileMissing',
+    'error.tokenMissing', 'error.noSpaces', 'error.noScope', 'error.kindLocked',
+    'error.filePathMissing', 'error.fileMissing',
     'error.fileEmpty', 'error.fileNotZip', 'error.fileNoPages', 'error.fileUnreadable',
     'error.url.empty', 'error.url.invalid', 'error.url.scheme', 'error.connection',
     'error.connection.denied', 'error.connection.http', 'error.exit', 'error.spawn',
     'error.cancelled', 'error.stateWrite', 'import.busy', 'import.notRunning',
+    'error.authRejected',
     'task.title', 'task.unavailable', 'task.rejected', 'task.failed', 'task.pauseRejected',
-    'task.card.heading', 'task.card.source', 'task.card.target', 'task.card.mode',
+    'task.card.heading', 'task.card.source', 'task.card.type', 'task.card.target', 'task.card.mode',
     'task.card.started', 'task.card.duration', 'task.card.added', 'task.card.changed',
-    'task.card.deprecated', 'task.card.skipped', 'task.card.result', 'task.card.error',
+    'task.card.deprecated', 'task.card.revived', 'task.card.skipped', 'task.card.result',
+    'task.card.error',
     'task.card.purpose',
     'task.result.success', 'task.result.failed', 'task.result.cancelled',
     'tool.search.title', 'tool.read.title', 'tool.review.title', 'tool.status.title',
     'duration.seconds', 'duration.minutes', 'source.api', 'source.file',
+    'type.confluence', 'type.jira',
     'mode.incremental', 'mode.full',
   ]
   const missing = hostKeys.filter(key => typeof english[key] !== 'string' || typeof russian[key] !== 'string')
@@ -1080,4 +1100,367 @@ test('a tool card speaks the language of the source it targets', () => {
   // An unknown id falls back to the default source, and an unknown language to English.
   assert.equal(cardLocale({ source: 'gone' }, registry), 'ru')
   assert.equal(cardLocale({}, { defaultId: 'plain', sources: registry.sources }), 'en')
+})
+
+test('a Jira source checks the connection and imports issues into its own base', async () => {
+  await withHome('jira', async () => {
+    const plugin = await boot({ withSchedule: true })
+    try {
+      const checked = await plugin.call('/sources/default/test', {
+        method: 'POST',
+        body: { type: 'jira', source: 'api', baseUrl: jiraUrl, token: TOKEN },
+      })
+      assert.equal(checked.status, 200, checked.text)
+      assert.equal(checked.data.type, 'jira')
+      assert.deepEqual(checked.data.spaces.map(space => space.key).sort(), ['DBA', 'OPS'])
+      assert.equal(checked.data.identity.username, 'API token user')
+
+      await plugin.call('/sources/default/token', { method: 'POST', body: { token: TOKEN } })
+      const saved = await plugin.call('/sources/default', {
+        method: 'POST',
+        body: { name: 'Ops issues', type: 'jira', source: 'api', baseUrl: jiraUrl, spaces: ['OPS'], spacesAll: false },
+      })
+      assert.equal(saved.status, 200, saved.text)
+      assert.equal(saved.data.source.type, 'jira')
+      assert.equal(saved.data.source.source, 'api')
+      assert.equal(saved.data.source.kindLocked, false)
+
+      const started = await plugin.call('/sources/default/import', {
+        method: 'POST', body: { full: true, locale: 'en' },
+      })
+      assert.equal(started.status, 200, started.text)
+      const job = await waitForJob(plugin, current => current.state !== 'running')
+      assert.equal(job.state, 'done', JSON.stringify(job.error))
+      assert.equal(job.type, 'jira')
+      assert.equal(job.stats.added, 3, JSON.stringify(job.stats))
+      assert.equal(job.stats.deprecated, 0)
+
+      const state = await plugin.call('/sources/default/state')
+      assert.equal(state.data.articleCount, 3)
+      assert.equal(state.data.kindLocked, true, 'a base with articles freezes its kind')
+
+      const base = join(process.env.KB_DIR, 'default')
+      const manifest = readFileSync(join(base, 'MANIFEST.jsonl'), 'utf8')
+        .split('\n').filter(Boolean).map(line => JSON.parse(line))
+      const row = manifest.find(entry => entry.id === 'OPS-101')
+      assert.ok(row, 'the issue key is the article id')
+      assert.equal(row.space, 'Operations')
+      assert.equal(row.source_url, `${jiraUrl}/browse/OPS-101`)
+      const text = readFileSync(join(base, row.path), 'utf8')
+      assert.match(text, /## Description/)
+      assert.match(text, /followers follow/, 'comments are part of the article')
+      assert.ok(existsSync(join(base, 'attachments', 'OPS-101', 'topology.png')))
+      assert.equal(existsSync(join(base, 'raw')), false, 'a Jira pull leaves no export cache')
+
+      // The report is a record of the run, and it names the kind of source.
+      const created = plugin.calls.filter(call => call.op === 'create')
+      assert.equal(created.length, 1, 'one Automation task per source')
+      assert.match(created[0].input.title, /Ops issues/)
+      assert.match(created[0].input.prompt, /Source kind: Jira/)
+    } finally {
+      await plugin.close()
+    }
+  })
+})
+
+test('a Jira source imports by JQL alone and survives an incremental pass', async () => {
+  await withHome('jira-jql', async () => {
+    const plugin = await boot()
+    try {
+      await plugin.call('/sources/default/token', { method: 'POST', body: { token: TOKEN } })
+      const saved = await plugin.call('/sources/default', {
+        method: 'POST',
+        body: {
+          name: 'Open issues', type: 'jira', source: 'api', baseUrl: jiraUrl,
+          spaces: [], spacesAll: false, jql: 'status = "Open"',
+        },
+      })
+      assert.equal(saved.status, 200, saved.text)
+      assert.equal(saved.data.source.jql, 'status = "Open"')
+
+      await plugin.call('/sources/default/import', { method: 'POST', body: { full: true, locale: 'en' } })
+      const job = await waitForJob(plugin, current => current.state !== 'running')
+      assert.equal(job.state, 'done', JSON.stringify(job.error))
+      assert.equal(job.stats.added, 1, 'the query selects one issue')
+
+      // An incremental pass reads part of the source: nothing may be tombstoned.
+      await plugin.call('/sources/default/import', { method: 'POST', body: { full: false, locale: 'en' } })
+      const again = await waitForJob(plugin, current => current.state !== 'running')
+      assert.equal(again.state, 'done', JSON.stringify(again.error))
+      assert.equal(again.stats.deprecated, 0)
+      const state = await plugin.call('/sources/default/state')
+      assert.equal(state.data.articleCount, 1)
+    } finally {
+      await plugin.close()
+    }
+  })
+})
+
+test('a Jira import without projects or a JQL is refused, and the kind stays locked', async () => {
+  await withHome('jira-guard', async () => {
+    const plugin = await boot()
+    try {
+      await plugin.call('/sources/default/token', { method: 'POST', body: { token: TOKEN } })
+      await plugin.call('/sources/default', {
+        method: 'POST',
+        body: { name: 'Scopeless', type: 'jira', source: 'api', baseUrl: jiraUrl, spaces: [], spacesAll: false, jql: '' },
+      })
+      const refused = await plugin.call('/sources/default/import', {
+        method: 'POST', body: { full: true, locale: 'en' },
+      })
+      assert.equal(refused.status, 400)
+      assert.equal(refused.data.error, 'error.noScope')
+
+      const wrongToken = await plugin.call('/sources/default/test', {
+        method: 'POST',
+        body: { type: 'jira', source: 'api', baseUrl: jiraUrl, token: 'not-the-token' },
+      })
+      assert.equal(wrongToken.status, 400)
+      assert.equal(wrongToken.data.error, 'error.authRejected')
+
+      // Import with a scope, then try to turn the base into a Confluence one.
+      await plugin.call('/sources/default', {
+        method: 'POST',
+        body: { spaces: ['OPS'], spacesAll: false },
+      })
+      await plugin.call('/sources/default/import', { method: 'POST', body: { full: true, locale: 'en' } })
+      const job = await waitForJob(plugin, current => current.state !== 'running')
+      assert.equal(job.state, 'done', JSON.stringify(job.error))
+
+      const retyped = await plugin.call('/sources/default', { method: 'POST', body: { type: 'confluence' } })
+      assert.equal(retyped.status, 400)
+      assert.equal(retyped.data.error, 'error.kindLocked')
+
+      // Clearing the base frees the kind, exactly as it frees the base URL.
+      const cleared = await plugin.call('/sources/default/clear', { method: 'POST', body: {} })
+      assert.equal(cleared.status, 200, cleared.text)
+      const now = await plugin.call('/sources/default', { method: 'POST', body: { type: 'confluence' } })
+      assert.equal(now.status, 200, now.text)
+      assert.equal(now.data.source.type, 'confluence')
+    } finally {
+      await plugin.close()
+    }
+  })
+})
+
+test('a Jira source and a Confluence source keep their own server and credentials', async () => {
+  await withHome('two-kinds', async () => {
+    const wikiServer = await startMock(['--token', 'wiki-token'])
+    const issuesServer = await startJiraMock(['--token', 'issues-token'])
+    const plugin = await boot()
+    try {
+      // Two sources, two servers, two credentials.
+      await plugin.call('/sources', { method: 'POST', body: { id: 'wiki', name: 'Wiki' } })
+      const wikiSaved = await plugin.call('/sources/wiki', {
+        method: 'POST',
+        body: {
+          type: 'confluence', source: 'api', auth: 'bearer', baseUrl: wikiServer.url,
+          spaces: ['DBA'], spacesAll: false,
+        },
+      })
+      assert.equal(wikiSaved.status, 200, wikiSaved.text)
+      await plugin.call('/sources/wiki/token', { method: 'POST', body: { token: 'wiki-token' } })
+
+      await plugin.call('/sources', { method: 'POST', body: { id: 'issues', name: 'Issues' } })
+      const issuesSaved = await plugin.call('/sources/issues', {
+        method: 'POST',
+        body: {
+          type: 'jira', source: 'api', auth: 'bearer', baseUrl: issuesServer.url,
+          spaces: ['OPS'], spacesAll: false,
+        },
+      })
+      assert.equal(issuesSaved.status, 200, issuesSaved.text)
+      await plugin.call('/sources/issues/token', { method: 'POST', body: { token: 'issues-token' } })
+
+      // One credential record per source, and each holds its own token.
+      assert.deepEqual([...plugin.records.keys()].sort(),
+        ['knowledge-base-tools/issues', 'knowledge-base-tools/wiki'])
+      assert.equal(plugin.records.get('knowledge-base-tools/wiki').payload.token, 'wiki-token')
+      assert.equal(plugin.records.get('knowledge-base-tools/issues').payload.token, 'issues-token')
+
+      // Each source reports its own kind, server and base directory.
+      const wikiState = await plugin.call('/sources/wiki/state')
+      const issuesState = await plugin.call('/sources/issues/state')
+      assert.equal(wikiState.data.type, 'confluence')
+      assert.equal(wikiState.data.baseUrl, wikiServer.url)
+      assert.equal(issuesState.data.type, 'jira')
+      assert.equal(issuesState.data.baseUrl, issuesServer.url)
+      assert.notEqual(wikiState.data.root, issuesState.data.root)
+
+      // The container list comes from the source's own API and its own token:
+      // Confluence answers space types, Jira answers project types.
+      const wikiSpaces = await plugin.call('/sources/wiki/spaces')
+      const issuesSpaces = await plugin.call('/sources/issues/spaces')
+      assert.equal(wikiSpaces.status, 200, wikiSpaces.text)
+      assert.equal(issuesSpaces.status, 200, issuesSpaces.text)
+      assert.deepEqual([...new Set(wikiSpaces.data.spaces.map(space => space.type))].sort(), ['global'])
+      assert.deepEqual([...new Set(issuesSpaces.data.spaces.map(space => space.type))].sort(),
+        ['service_desk', 'software'])
+
+      // A token of one server is refused by the other, and the refusal names it.
+      const crossed = await plugin.call('/sources/issues/test', {
+        method: 'POST',
+        body: { type: 'jira', source: 'api', baseUrl: issuesServer.url, token: 'wiki-token' },
+      })
+      assert.equal(crossed.status, 400)
+      assert.equal(crossed.data.error, 'error.authRejected')
+
+      // Both import, each into its own base, each with its own ids.
+      await plugin.call('/sources/wiki/import', { method: 'POST', body: { full: true, locale: 'en' } })
+      const wikiJob = await waitForJob(plugin, job => job.state !== 'running',
+        { path: '/sources/wiki/job' })
+      assert.equal(wikiJob.state, 'done', JSON.stringify(wikiJob.error))
+      assert.equal(wikiJob.type, 'confluence')
+      assert.equal(wikiJob.stats.added, 2)
+
+      await plugin.call('/sources/issues/import', { method: 'POST', body: { full: true, locale: 'en' } })
+      const issuesJob = await waitForJob(plugin, job => job.state !== 'running',
+        { path: '/sources/issues/job' })
+      assert.equal(issuesJob.state, 'done', JSON.stringify(issuesJob.error))
+      assert.equal(issuesJob.type, 'jira')
+      assert.equal(issuesJob.stats.added, 3)
+
+      const ids = name => readFileSync(join(process.env.KB_DIR, name, 'MANIFEST.jsonl'), 'utf8')
+        .split('\n').filter(Boolean).map(line => JSON.parse(line).id).sort()
+      assert.deepEqual(ids('wiki'), ['1001', '1002'])
+      assert.deepEqual(ids('issues'), ['OPS-101', 'OPS-102', 'OPS-103'])
+
+      // Deleting one source leaves the other's base and credential intact.
+      await plugin.call('/sources/wiki/delete', { method: 'POST' })
+      assert.equal(existsSync(join(process.env.KB_DIR, 'wiki')), false)
+      assert.ok(existsSync(join(process.env.KB_DIR, 'issues', 'kb.sqlite')))
+      assert.deepEqual([...plugin.records.keys()], ['knowledge-base-tools/issues'])
+      const survivor = await plugin.call('/sources/issues/state')
+      assert.equal(survivor.data.articleCount, 3)
+    } finally {
+      await plugin.close()
+      wikiServer.stop()
+      issuesServer.stop()
+    }
+  })
+})
+
+test('the connection test falls back to saved credentials when the form fields are empty', async () => {
+  await withHome('saved-credentials', async () => {
+    const plugin = await boot()
+    try {
+      // The page sends its form state, and a stored secret is not in that state:
+      // the field is an empty string, not a missing key.
+      await plugin.call('/token', { method: 'POST', body: { token: TOKEN } })
+      const bearer = await plugin.call('/test', {
+        method: 'POST',
+        body: { source: 'api', type: 'confluence', baseUrl: mockUrl, auth: 'bearer', token: '' },
+      })
+      assert.equal(bearer.status, 200, bearer.text)
+      assert.equal(bearer.data.spaces.length, 2)
+
+      const basic = await startMock(['--user', 'tester', '--password', 's3cret'])
+      try {
+        await plugin.call('/basic', { method: 'POST', body: { user: 'tester', password: 's3cret' } })
+        const checked = await plugin.call('/test', {
+          method: 'POST',
+          body: {
+            source: 'api', type: 'confluence', baseUrl: basic.url, auth: 'basic',
+            user: 'tester', password: '',
+          },
+        })
+        assert.equal(checked.status, 200, checked.text)
+        assert.equal(checked.data.identity.username, 'tester')
+      } finally {
+        basic.stop()
+      }
+    } finally {
+      await plugin.close()
+    }
+  })
+})
+
+test('the phase the engine announces reaches the page, and every phase has a label', async () => {
+  const english = JSON.parse(readFileSync(join(PLUGIN, 'locale', 'en.json'), 'utf8'))
+  const russian = JSON.parse(readFileSync(join(PLUGIN, 'locale', 'ru.json'), 'utf8'))
+  for (const name of ['listing', 'writing', 'indexing']) {
+    assert.equal(typeof english[`phase.${name}`], 'string', `en phase.${name}`)
+    assert.equal(typeof russian[`phase.${name}`], 'string', `ru phase.${name}`)
+  }
+
+  await withHome('phase', async () => {
+    // A slow server, so the stage can be observed while the run is going: the
+    // phase describes a running engine and is cleared when the run settles.
+    const slow = await startJiraMock(['--delay', '1'])
+    const plugin = await boot()
+    try {
+      // Its own source: the job map lives in the module, so a source id reused
+      // from another test would answer with that test's finished job.
+      await plugin.call('/sources', { method: 'POST', body: { id: 'phases', name: 'Phases' } })
+      await plugin.call('/sources/phases/token', { method: 'POST', body: { token: TOKEN } })
+      await plugin.call('/sources/phases', {
+        method: 'POST',
+        body: {
+          type: 'jira', source: 'api', baseUrl: slow.url, spaces: ['OPS'], spacesAll: false,
+        },
+      })
+      const idle = await plugin.call('/sources/phases/state')
+      assert.equal(idle.data.job.phase, '')
+
+      await plugin.call('/sources/phases/import', { method: 'POST', body: { full: true, locale: 'en' } })
+      let observed = ''
+      const deadline = Date.now() + 20_000
+      while (Date.now() < deadline) {
+        const current = (await plugin.call('/sources/phases/job')).data
+        if (current.phase) {
+          observed = current.phase
+          break
+        }
+        if (current.state !== 'running') break
+        await delay(100)
+      }
+      assert.ok(['listing', 'writing', 'indexing'].includes(observed),
+        `the stage must be visible while the run goes, saw ${JSON.stringify(observed)}`)
+
+      const job = await waitForJob(plugin, current => current.state !== 'running',
+        { path: '/sources/phases/job', timeoutMs: 60_000 })
+      assert.equal(job.state, 'done', JSON.stringify(job.error))
+      assert.ok(job.lines.includes('PHASE writing'), JSON.stringify(job.lines))
+      assert.ok(job.lines.includes('PHASE indexing'), JSON.stringify(job.lines))
+      assert.equal(job.phase, '', 'a finished job has no stage')
+    } finally {
+      await plugin.close()
+      slow.stop()
+    }
+  })
+})
+
+test('a Jira import can be stopped and leaves no stop marker behind', async () => {
+  await withHome('jira-stop', async () => {
+    const slow = await startJiraMock(['--delay', '1'])
+    const plugin = await boot()
+    try {
+      await plugin.call('/sources/default/token', { method: 'POST', body: { token: TOKEN } })
+      await plugin.call('/sources/default', {
+        method: 'POST',
+        body: {
+          type: 'jira', source: 'api', baseUrl: slow.url, spaces: ['OPS'], spacesAll: false,
+        },
+      })
+      const started = await plugin.call('/sources/default/import', {
+        method: 'POST', body: { full: true, locale: 'en' },
+      })
+      assert.equal(started.status, 200, started.text)
+      const stopping = await plugin.call('/sources/default/cancel', { method: 'POST', body: {} })
+      assert.equal(stopping.status, 200, stopping.text)
+      assert.equal(stopping.data.job.cancelling, true)
+
+      const job = await waitForJob(plugin, current => current.state !== 'running', { timeoutMs: 60_000 })
+      assert.equal(job.state, 'cancelled', JSON.stringify(job.error))
+      // Assert the cancel itself, not how far the run got: where the stop lands
+      // depends on the machine, and a timing-based count is a flaky assertion.
+      assert.equal(job.exitCode, 3, JSON.stringify(job.error))
+      assert.equal(job.stats.deprecated, 0, 'a stopped run tombstones nothing')
+      assert.equal(existsSync(join(process.env.KB_DIR, 'default', '.cancel')), false,
+        'the stop request must not survive the run')
+    } finally {
+      await plugin.close()
+      slow.stop()
+    }
+  })
 })

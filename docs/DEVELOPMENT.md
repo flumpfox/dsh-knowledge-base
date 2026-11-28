@@ -17,7 +17,7 @@ running it against a live profile.
 | Path | What it is |
 |---|---|
 | `engine/kb.py` | the engine: import, fetch, search, audit, export/import of a base |
-| `engine/tests/` | fixtures, a Confluence mock, the end-to-end engine cases |
+| `engine/tests/` | fixtures, Confluence and Jira mocks, the end-to-end engine cases |
 | `plugin/` | the DSH bundle: tools, routes, settings page, locales |
 | `skill/` | the skill installed into `~/.dsh/skills/knowledge-base` |
 | `tools/` | repository scripts: tests, packaging, the secret check |
@@ -27,9 +27,11 @@ running it against a live profile.
 ## Tests
 
 ```powershell
-npm test                  # engine cases and the plugin suite
+npm test                  # engine cases, the plugin suite and the tooling tests
 npm run test:engine       # engine only
 npm run test:plugin       # plugin only
+npm run test:tools        # repository tooling only
+npm run check-skill       # does the installed skill copy match this checkout?
 npm run pack              # build dist/dsh-knowledge-base-<version>.tgz
 npm run check-secrets     # scan tracked files and the package
 ```
@@ -37,6 +39,16 @@ npm run check-secrets     # scan tracked files and the package
 The plugin tests spawn the real engine and the mock, so they need Python. They isolate themselves
 with `KB_DIR` (a temporary home) and never touch `~/.dsh/kb`; the engine tests use `KB_HOME` or an
 explicit `--kb`.
+
+**The installed skill copy.** The plugin resolves the engine in this order: `KB_ENGINE`,
+`~/.dsh/skills/knowledge-base/scripts/kb.py`, then the copy in this checkout. On a machine where the
+skill is installed the installed copy wins, and nothing updates it: after an engine change the plugin
+keeps running the old code until someone copies it over. `npm run check-skill` compares `skill/` with
+the installed directory (and `engine/kb.py` with `skill/scripts/kb.py`) and fails on any difference;
+`npm run check-skill -- --sync` copies this checkout over the installation, and `--skill-dir <path>`
+checks another directory. A machine without the skill installed is not, by itself, a failure: the run says "not installed" and
+exits 0 — but a `skill/scripts/kb.py` that differs from `engine/kb.py` still fails, installed or not,
+and CI runs that check in its tooling job.
 
 ## Running against a live profile
 
@@ -47,6 +59,11 @@ explicit `--kb`.
    or use DevTools).
 3. Renaming the package or changing its row id needs an app restart, because the loader reads the
    profile at startup.
+
+Never pass a directory or a `link:` spec to `plugin_manager install_bundle`: it expects a package
+name or a `.tgz`, and a directory is treated as a package named after the folder. One such attempt
+left the linked checkout empty; restore it with `git checkout -- plugin` and use the profile
+`package.json` plus `pnpm install` instead.
 
 Data lives outside the repository: `KB_DIR` (default `~/.dsh/kb`) holds `knowledge-sources.json`,
 one directory per source and `exports/`.
@@ -64,7 +81,9 @@ one directory per source and `exports/`.
 
 ## Release loop
 
-1. Bump the version in `plugin/package.json`, update both changelogs.
+1. Bump the version in `plugin/package.json`, the root `package.json`, `engine/kb.py`
+   (`VERSION`, then copy the file to `skill/scripts/kb.py`), both README badges and both
+   changelogs; `npm run check-skill` proves the two engine copies agree.
 2. `npm test` and `npm run check-secrets` must be green.
 3. Tag `vX.Y.Z` in the private repository; the release workflow builds the `.tgz`, `skill.zip`
    and `SHA256SUMS` and attaches them to the GitHub Release.

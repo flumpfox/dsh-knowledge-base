@@ -2,7 +2,8 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
   ProgressState, articlePath, clampInt, dueMode, elapsedMs, formatBytes, interpolate,
-  normalizeBaseUrl, pageUrl, parseImportSummary, parseInspect, parseProgressLine, validateBaseUrl,
+  normalizeBaseUrl, pageUrl, parseImportSummary, parseInspect, parsePhaseLine, parseProgressLine,
+  validateBaseUrl,
 } from '../lib/core.js'
 
 test('progress lines follow the documented shape', () => {
@@ -39,14 +40,17 @@ test('the import summary is read from kb.py stdout', () => {
     '  changed    1',
     '  unchanged  0',
     '  deprecated 2',
+    '  revived    1',
     '  skipped    4',
     '  filtered   5',
     '  kb         C:\\kb',
     '  skipped files:',
     '    - x.html: no content',
   ])
-  assert.deepEqual(stats, { added: 3, changed: 1, unchanged: 0, deprecated: 2, skipped: 4, filtered: 5 })
-  assert.deepEqual(parseImportSummary([]), { added: 0, changed: 0, unchanged: 0, deprecated: 0, skipped: 0, filtered: 0 })
+  assert.deepEqual(stats,
+    { added: 3, changed: 1, unchanged: 0, deprecated: 2, revived: 1, skipped: 4, filtered: 5 })
+  assert.deepEqual(parseImportSummary([]),
+    { added: 0, changed: 0, unchanged: 0, deprecated: 0, revived: 0, skipped: 0, filtered: 0 })
   assert.equal(parseImportSummary(['  added      7']).added, 7)
 })
 
@@ -137,4 +141,29 @@ test('a page URL points at the original Confluence page', () => {
     'https://wiki.example.local/confluence/pages/viewpage.action?pageId=42')
   assert.equal(pageUrl('', '42'), '', 'a file source has no page URL')
   assert.equal(pageUrl('http://kb.local', ''), '')
+})
+
+test('a Jira article links to its issue, not to a Confluence page', () => {
+  assert.equal(pageUrl('https://jira.example.local', 'OPS-123', 'jira'),
+    'https://jira.example.local/browse/OPS-123')
+  assert.equal(pageUrl('https://jira.example.local/jira/', 'OPS-123', 'jira'),
+    'https://jira.example.local/jira/browse/OPS-123')
+  assert.equal(pageUrl('https://jira.example.local', 'OPS 1', 'jira'),
+    'https://jira.example.local/browse/OPS%201')
+  assert.equal(pageUrl('https://jira.example.local', '', 'jira'), '')
+  assert.equal(pageUrl('https://jira.example.local', '42'), 
+    'https://jira.example.local/pages/viewpage.action?pageId=42',
+    'the default stays a Confluence page')
+})
+
+test('a phase line names the stage, and nothing else does', () => {
+  assert.equal(parsePhaseLine('PHASE listing'), 'listing')
+  assert.equal(parsePhaseLine('PHASE writing'), 'writing')
+  assert.equal(parsePhaseLine('  PHASE indexing  '), 'indexing')
+  // An unknown stage is neither shown raw nor mistaken for progress.
+  assert.equal(parsePhaseLine('PHASE exploding'), null)
+  assert.equal(parsePhaseLine('PHASE'), null)
+  assert.equal(parsePhaseLine('PROGRESS 1/2 DBA'), null)
+  assert.equal(parsePhaseLine('jql:  created >= "1970-01-01" ORDER BY updated ASC'), null)
+  assert.equal(parsePhaseLine(null), null)
 })

@@ -5,8 +5,8 @@ Russian translation: [README.ru.md](README.ru.md).
 DSH bundle that builds local knowledge bases for the agent: four tools over the corpus produced by
 `kb.py`, plus a Settings → Knowledge base section that configures the source, imports spaces, shows
 live progress, exports and imports bases, and records each run in the Automation tasks page.
-Confluence Server / Data Center is supported now (REST API or an HTML export); Jira, Obsidian and
-other sources are planned.
+Confluence Server / Data Center is supported now (REST API or an HTML export), and so is Jira
+Server / Data Center over REST API 2 and a JQL query; Obsidian and other sources are planned.
 
 | Half | File | Responsibility |
 |---|---|---|
@@ -25,7 +25,7 @@ All routes live under `/x-knowledge-base` and answer JSON.
 |---|---|
 | `GET/POST /sources` | list the registry; create a source with a name and an id |
 | `POST /default`, `POST /workspaces` | choose the default source; bind a workspace set |
-| `GET/POST /sources/<id>` | read the state; save the source settings |
+| `GET /sources/<id>/state`, `POST /sources/<id>` | read the state; save the source settings |
 | `POST /sources/<id>/{delete,clear}` | delete the source; delete its base files only |
 | `POST /sources/<id>/{test,spaces}` | check the connection; list spaces |
 | `POST /sources/<id>/{import,cancel}` | start an import; stop it |
@@ -43,7 +43,7 @@ plugin, or `plugin_manager install_bundle <path>`), put `skill.zip` into
 
 For development, link `plugin/` into a profile (`link:` dependency plus the bundle entry) and
 toggle the bundle with `set_bundle`; a linked Host module reloads without a restart, client changes
-need a page refresh. `npm test` runs the plugin suite (51 cases) through the repository tooling,
+need a page refresh. `npm test` runs the plugin suite (61 cases) through the repository tooling,
 which also finds Python for the integration tests.
 
 A linked bundle resolves imports from the checkout, not from the profile, so

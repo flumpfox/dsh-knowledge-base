@@ -13,6 +13,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import urllib.request
 import zipfile
 from pathlib import Path
 
@@ -278,6 +279,33 @@ def main():
     r = run("import", "--zip", str(two), "--spaces", "NOPE", kb=kb6)
     check("unknown space rejected", r.returncode == 3 and "none of the requested spaces" in r.stderr, r.stderr)
 
+    print("case 11b: a page that is in the source leaves its tombstone")
+    sys.path.insert(0, str(ROOT))
+    import kb as kb_mod_revive  # noqa: E402
+    kb_rev = WORK / "kb-revive"
+    r = run("import", "--zip", str(two), kb=kb_rev)
+    check("revive fixture imported", "added      2" in r.stdout, r.stdout)
+    # The 1.0.0 incremental bug kept the article and marked it gone; the page is
+    # still in the source, so the next pass must return it to current.
+    page = article(kb_rev, "101")
+    fm, body = kb_mod_revive.fm_parse(page.read_text(encoding="utf-8"))
+    fm["status"] = "deprecated"
+    fm["deprecated_on"] = "2026-01-01"
+    fm["notes"] = "Source page no longer present in the export."
+    page.write_text(kb_mod_revive.fm_dump(fm) + "\n\n" + body, encoding="utf-8")
+    rows = manifest(kb_rev)
+    rows["101"]["status"] = "deprecated"
+    (kb_rev / "MANIFEST.jsonl").write_text(
+        "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows.values()), encoding="utf-8")
+
+    r = run("import", "--zip", str(two), kb=kb_rev)
+    check("the run counts the revived page", "revived    1" in r.stdout, r.stdout)
+    check("the article is current again", manifest(kb_rev)["101"]["status"] == "current",
+          str(manifest(kb_rev)["101"]["status"]))
+    fm_after = article(kb_rev, "101").read_text(encoding="utf-8")
+    check("the tombstone date is gone", "deprecated_on" not in fm_after, fm_after[:300])
+    check("the importer's note is gone", "no longer present" not in fm_after, fm_after[:300])
+
     print("case 12: inspect rejects what the file source must not accept")
     r = run("inspect", "--zip", str(WORK / "absent.zip"), "--json")
     check("missing file -> code file-missing",
@@ -324,12 +352,198 @@ def main():
                 "--since", "2025-01-01", kb=WORK / "kb-api-since")
         check("since fetch exit 0", r.returncode == 0, r.stderr[-400:])
         check("only newer pages imported", "added      2" in r.stdout, r.stdout + r.stderr[-200:])
+
+        # Regression: an incremental pass sees part of the source, so a page it
+        # did not ask for is not gone and must never be tombstoned.
+        partial = WORK / "kb-api-progress"
+        r = run("fetch", "--url", url, "--token", "test-token", "--since", "2026-01-01", kb=partial)
+        check("incremental fetch exits 0", r.returncode == 0, r.stderr[-400:])
+        check("incremental fetch tombstones nothing", "deprecated 0" in r.stdout, r.stdout)
+        check("a page outside the window stays current",
+              manifest(partial)["1002"]["status"] == "current", str(manifest(partial)["1002"]["status"]))
+        check("the partial view says so", "tombstones: skipped" in r.stderr, r.stderr[-300:])
+        r = run("fetch", "--url", url, "--token", "test-token", "--since", "2030-01-01", kb=partial)
+        check("an empty incremental window is a success",
+              r.returncode == 0 and "nothing changed" in r.stderr and "deprecated 0" in r.stdout,
+              r.stdout + r.stderr[-300:])
     finally:
         mock.terminate()
         try:
             mock.wait(timeout=5)
         except subprocess.TimeoutExpired:
             mock.kill()
+
+    print("case 14b: Jira source — projects, JQL, issues and attachments")
+    jira = subprocess.Popen(
+        [PY, str(HERE / "mock_jira.py"), "--port", "0"],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, encoding="utf-8",
+    )
+    try:
+        jport = jira.stdout.readline().strip().split("=", 1)[1]
+        jurl = f"http://127.0.0.1:{jport}"
+        kb_jira = WORK / "kb-jira"
+        r = run("fetch", "--kind", "jira", "--url", jurl, "--token", "test-token",
+                "--progress", kb=kb_jira)
+        check("jira fetch exit 0", r.returncode == 0, r.stderr[-400:])
+        check("every issue becomes an article", "added      4" in r.stdout, r.stdout + r.stderr[-200:])
+        # A long run says what stage it is in: a progress bar that reached its
+        # total while articles are still being written reads as a hung import.
+        for stage in ("PHASE listing", "PHASE writing", "PHASE indexing"):
+            check(f"the run announces {stage.split()[1]}", stage in r.stderr, r.stderr[-500:])
+        check("the listing spool is gone after the run",
+              not list((kb_jira / "raw").glob("*.jsonl")), str(list((kb_jira / "raw").glob("*"))))
+        lines = [ln for ln in r.stderr.splitlines() if ln.startswith("PROGRESS ")]
+        check("jira progress knows the issue total", bool(lines) and lines[-1].split(" ")[1] == "4/4",
+              str(lines))
+        check("jira progress names the project", {"OPS", "DBA"} <= {ln.rsplit(" ", 1)[-1] for ln in lines},
+              str(lines))
+        check("the query is printed for the reader", "ORDER BY updated ASC" in r.stderr, r.stderr[-300:])
+        # A relative period is not a safe "everything": Jira refuses five digits
+        # ("Date value '-36500d' ... is invalid"), so the default is a real date.
+        check("an unscoped query uses a literal date, not a period",
+              'created >= "1970-01-01"' in r.stderr and "36500" not in r.stderr, r.stderr[-400:])
+
+        row = manifest(kb_jira)["OPS-101"]
+        check("the issue key is the article id", row["id"] == "OPS-101", str(row))
+        check("the project becomes the space", row["space"] == "Operations", str(row["space"]))
+        check("the source link opens the issue", row["source_url"] == f"{jurl}/browse/OPS-101",
+              row["source_url"])
+        check("the issue date becomes source_updated", row["source_updated"] == "2026-09-14",
+              str(row["source_updated"]))
+        page = article(kb_jira, "OPS-101")
+        text = page.read_text(encoding="utf-8") if page else ""
+        check("the header carries key, type, status and assignee",
+              all(bit in text for bit in ("**OPS-101**", "Task", "In Progress", "Ivan Petrov")),
+              text[:600])
+        check("the description becomes markdown",
+              "## Description" in text and "drain the leader" in text, text[:800])
+        check("a rendered table stays a table", "| Site | Owner |" in text, text[-900:])
+        check("comments become their own section",
+              "## Comments" in text and "followers follow" in text, text[-700:])
+        check("an issue link becomes a local link",
+              "ops-102-pgbouncer-pool-exhausted--OPS-102.md" in text and "jira:/browse" not in text,
+              text[-900:])
+        check("an attachment is saved inside the base",
+              (kb_jira / "attachments" / "OPS-101" / "topology.png").exists(), "attachment missing")
+        check("the image points at the saved copy",
+              "![Topology](../attachments/OPS-101/topology.png)" in text, text[-900:])
+        check("the article is searchable",
+              "ops-101-rotate-patroni-passwords" in (kb_jira / "INDEX.md").read_text(encoding="utf-8"),
+              (kb_jira / "INDEX.md").read_text(encoding="utf-8")[:400])
+
+        # A rerun over a base that already holds the attachment must not pull it
+        # again: the same file over a slow link was hours of a cancelled import.
+        def attachment_hits():
+            with urllib.request.urlopen(f"{jurl}/__stats") as answer:
+                return json.loads(answer.read().decode("utf-8"))["attachments"]
+
+        first_hits = attachment_hits()
+        r = run("fetch", "--kind", "jira", "--url", jurl, "--token", "test-token", kb=kb_jira)
+        check("a second jira run exits 0", r.returncode == 0, r.stderr[-300:])
+        check("a second jira run changes nothing", "unchanged  4" in r.stdout, r.stdout)
+        check("a rerun does not download an attachment it already holds",
+              attachment_hits() == first_hits, f"{first_hits} -> {attachment_hits()}")
+
+        # A manifest can be missing after a killed run: the articles are there, so
+        # the rows are rebuilt from their frontmatter and the diff keeps working.
+        (kb_jira / "MANIFEST.jsonl").unlink()
+        r = run("fetch", "--kind", "jira", "--url", jurl, "--token", "test-token", kb=kb_jira)
+        check("a run without a manifest still reconciles", "unchanged  4" in r.stdout,
+              r.stdout + r.stderr[-200:])
+        check("the recovered manifest is written back", (kb_jira / "MANIFEST.jsonl").exists())
+        check("recovery is reported", "recovered" in r.stderr, r.stderr[-300:])
+
+        print("case 14c: Jira — project list, a user JQL, an incremental pass, a bad token")
+        r = run("fetch", "--kind", "jira", "--url", jurl, "--token", "test-token", "--list-spaces")
+        check("the project list is key and name",
+              "OPS\tOperations" in r.stdout and "DBA\tDatabases" in r.stdout, r.stdout)
+
+        kb_jql = WORK / "kb-jira-jql"
+        r = run("fetch", "--kind", "jira", "--url", jurl, "--token", "test-token",
+                "--jql", 'status = "Open"', kb=kb_jql)
+        check("a user JQL narrows the run", "added      1" in r.stdout, r.stdout + r.stderr[-200:])
+        check("the narrowed run wrote the matching issue",
+              sorted(manifest(kb_jql)) == ["DBA-201"], str(sorted(manifest(kb_jql))))
+
+        r = run("fetch", "--kind", "jira", "--url", jurl, "--token", "test-token",
+                "--since", "2026-01-01", kb=kb_jira)
+        check("an incremental pass exits 0", r.returncode == 0, r.stderr[-400:])
+        check("an incremental pass tombstones nothing", "deprecated 0" in r.stdout, r.stdout)
+        check("an issue outside the window stays current",
+              manifest(kb_jira)["OPS-102"]["status"] == "current",
+              str(manifest(kb_jira)["OPS-102"]["status"]))
+        check("the partial view says so", "tombstones: skipped" in r.stderr, r.stderr[-300:])
+
+        r = run("fetch", "--kind", "jira", "--url", jurl, "--token", "test-token",
+                "--since", "2030-01-01", kb=kb_jira)
+        check("an empty incremental window is a success",
+              r.returncode == 0 and "deprecated 0" in r.stdout and "nothing changed" in r.stderr,
+              r.stdout + r.stderr[-300:])
+
+        r = run("fetch", "--kind", "jira", "--url", jurl, "--token", "wrong-token",
+                kb=WORK / "kb-jira-denied")
+        check("a rejected token is named, not summarised",
+              r.returncode == 2 and "401" in r.stderr and "access token" in r.stderr,
+              r.stderr[-300:])
+
+        r = run("fetch", "--kind", "jira", "--url", jurl, "--token", "test-token",
+                "--jql", 'fixVersion = "1.0"', kb=WORK / "kb-jira-bad-query")
+        check("a refused query is reported as the query, not as raw JSON",
+              r.returncode == 2 and "Jira refused the query" in r.stderr
+              and "fixVersion" in r.stderr and '"errorMessages"' not in r.stderr,
+              r.stderr[-400:])
+
+        print("case 14e: --no-attachments and --dry-run touch nothing")
+        kb_plain = WORK / "kb-jira-noattachments"
+        r = run("fetch", "--kind", "jira", "--url", jurl, "--token", "test-token",
+                "--no-attachments", kb=kb_plain)
+        check("a run without attachments still writes the articles",
+              r.returncode == 0 and "added      4" in r.stdout, r.stdout + r.stderr[-200:])
+        check("no attachment directory is created", not (kb_plain / "attachments").exists(),
+              str(list(kb_plain.rglob("*")))[:300])
+        kb_dry = WORK / "kb-jira-dryrun"
+        r = run("fetch", "--kind", "jira", "--url", jurl, "--token", "test-token",
+                "--dry-run", kb=kb_dry)
+        check("a dry run writes no article", not list(kb_dry.rglob("*.md")),
+              str(list(kb_dry.rglob("*")))[:300])
+        check("a dry run writes no attachment", not (kb_dry / "attachments").exists(),
+              str(list(kb_dry.rglob("*")))[:300])
+
+        r = run("fetch", "--kind", "jira", "--url", jurl, "--token", "test-token",
+                "--spaces", "OPS", kb=kb_jira)
+        check("a narrowed project set tombstones the dropped one",
+              manifest(kb_jira)["DBA-201"]["status"] == "deprecated",
+              str(manifest(kb_jira)["DBA-201"]["status"]))
+    finally:
+        jira.terminate()
+        try:
+            jira.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            jira.kill()
+
+    print("case 14d: a download cut short skips that file, not the import")
+    broken = subprocess.Popen(
+        [PY, str(HERE / "mock_jira.py"), "--port", "0", "--truncate-attachment"],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, encoding="utf-8",
+    )
+    try:
+        bport = broken.stdout.readline().strip().split("=", 1)[1]
+        burl = f"http://127.0.0.1:{bport}"
+        kb_broken = WORK / "kb-jira-broken"
+        r = run("fetch", "--kind", "jira", "--url", burl, "--token", "test-token", kb=kb_broken)
+        check("a truncated download does not stop the import",
+              r.returncode == 0 and "added      4" in r.stdout, r.stdout + r.stderr[-500:])
+        check("the cut file is not kept",
+              not (kb_broken / "attachments" / "OPS-101" / "topology.png").exists(), "file exists")
+        check("the skip is logged", "topology.png" in r.stderr and "skipped" in r.stderr,
+              r.stderr[-500:])
+        check("the article is still written", article(kb_broken, "OPS-101") is not None)
+    finally:
+        broken.terminate()
+        try:
+            broken.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            broken.kill()
 
     print("case 15: the skill ships the same engine")
     twins = [ROOT / "kb.py", ROOT.parent / "skill" / "scripts" / "kb.py"]
@@ -355,6 +569,67 @@ def main():
     check("an empty name still yields a component", kb_mod.safe_component("   ") == "_")
     long_name = kb_mod.safe_component("x" * 300 + ".png")
     check("long names keep their extension", len(long_name) <= 120 and long_name.endswith(".png"), str(len(long_name)))
+
+    print("case 16b: a cancelled stream keeps what it wrote and tombstones nothing")
+    cancel_kb = WORK / "kb-jira"
+    cancel_L = kb_mod.kb_layout(cancel_kb)
+    before_rows = manifest(cancel_kb)
+
+    def cancelled_stream():
+        yield {
+            "id": "OPS-900", "space": "Operations", "title": "OPS-900: written before the stop",
+            "label": "OPS-900", "rel": "operations/ops-900--OPS-900.md", "url": "",
+            "source_updated": "2026-01-01", "body": "# written before the stop\n\nkeep me\n",
+        }
+        raise kb_mod.PartialStream()
+
+    import contextlib
+    import io
+    err = io.StringIO()
+    with contextlib.redirect_stderr(err):
+        stats = kb_mod.write_pages(cancel_kb, cancel_L, cancelled_stream(), partial=False)
+    after_rows = manifest(cancel_kb)
+    check("the page written before the cancel is kept", stats["added"] == 1, str(stats))
+    check("its file is on disk", article(cancel_kb, "OPS-900") is not None, str(after_rows.keys()))
+    check("the manifest knows it", "OPS-900" in after_rows, str(sorted(after_rows)))
+    check("nothing else is tombstoned by a stopped run",
+          all(after_rows[pid]["status"] == before_rows[pid]["status"]
+              for pid in before_rows), str({pid: row["status"] for pid, row in after_rows.items()}))
+    check("the reason is reported", "stopped early" in err.getvalue(), err.getvalue()[-300:])
+    check("and the tombstone pass is explained", "stopped before the source was exhausted" in err.getvalue(),
+          err.getvalue()[-300:])
+
+    print("case 16c: a retitled page keeps its hand-maintained frontmatter")
+    kb_ren = WORK / "kb-rename"
+    L_ren = kb_mod.kb_layout(kb_ren)
+
+    def renamed_page(title, rel, body):
+        return {"id": "X-1", "space": "Ops", "title": title, "label": "X-1", "rel": rel,
+                "url": "", "source_updated": "2026-01-01", "body": body}
+
+    kb_mod.write_pages(kb_ren, L_ren,
+                       [renamed_page("X-1: first title", "ops/x-1-first--X-1.md", "# body\n\nkeep\n")],
+                       all_ids={"X-1"}, url_of=lambda p: "test:x")
+    first = article(kb_ren, "X-1")
+    fm, body = kb_mod.fm_parse(first.read_text(encoding="utf-8"))
+    fm["status"] = "legacy"
+    fm["owner"] = "anna"
+    fm["notes"] = "hand note"
+    first.write_text(kb_mod.fm_dump(fm) + "\n\n" + body, encoding="utf-8")
+
+    stats = kb_mod.write_pages(
+        kb_ren, L_ren,
+        [renamed_page("X-1: second title", "ops/x-1-second--X-1.md", "# body\n\nkeep\n")],
+        all_ids={"X-1"}, url_of=lambda p: "test:x")
+    moved = article(kb_ren, "X-1")
+    fm2, _ = kb_mod.fm_parse(moved.read_text(encoding="utf-8"))
+    check("the rename moves the file", moved.name.startswith("x-1-second"), moved.name)
+    check("the status survives the rename", str(fm2.get("status")) == "legacy", str(fm2))
+    check("the owner survives the rename", str(fm2.get("owner")) == "anna", str(fm2))
+    check("the note survives the rename", str(fm2.get("notes")) == "hand note", str(fm2))
+    check("a rename is one changed page", stats.get("changed") == 1 and stats.get("added") == 0,
+          str(stats))
+    check("a rename is not a duplicate", stats.get("duplicates") == 0, str(stats))
 
     print("case 17: two archive files claiming one page id")
     dupes = WORK / "dupes.zip"
@@ -470,7 +745,9 @@ def main():
 
     print("case 21: --version and the registry default source")
     r = subprocess.run([PY, str(KB_PY), "--version"], capture_output=True, text=True, encoding="utf-8")
-    check("version is printed", "kb.py 1.0.0" in r.stdout, r.stdout + r.stderr)
+    expected = json.loads((ROOT.parent / "package.json").read_text(encoding="utf-8"))["version"]
+    check("version is printed and matches the package",
+          f"kb.py {expected}" in r.stdout, r.stdout + r.stderr)
     home = WORK / "home-default"
     if home.exists():
         shutil.rmtree(home)
@@ -493,6 +770,18 @@ def main():
                             "KB_DIR": str(empty_home)})
     check("without a registry the engine explains the requirement",
           r.returncode != 0 and "no knowledge base configured" in r.stderr, r.stderr[-300:])
+
+    print("case 22: a pending stop request ends the run before any request")
+    marker = WORK / "cancel-now"
+    marker.write_text("stop", encoding="utf-8")
+    # No server: the run must stop before contacting one at all.
+    r = run("fetch", "--kind", "jira", "--url", "http://127.0.0.1:1", "--token", "test-token",
+            "--cancel-file", str(marker), kb=WORK / "kb-jira-cancel")
+    check("a pending stop ends the run before any request",
+          r.returncode == 3 and "cancelled before contacting the server" in r.stderr,
+          r.stderr[-300:])
+    check("the run removes the stop request it obeyed", not marker.exists(), str(marker))
+    check("and reports zeros rather than an import", "added      0" in r.stdout, r.stdout)
 
     print()
     if failures:

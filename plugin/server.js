@@ -22,16 +22,25 @@ import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
   ProgressState, clampInt, dueMode, elapsedMs, interpolate, normalizeBaseUrl,
-  parseImportSummary, parseInspect, validateBaseUrl,
+  parseImportSummary, parseInspect, parsePhaseLine, validateBaseUrl,
 } from './lib/core.js'
 import {
-  blankSource, normalizeRegistry, normalizeSource, slugify, sourceIdsFor, uniqueId, urlLockedFor,
+  blankSource, kindLockedFor, normalizeRegistry, normalizeSource, slugify, sourceIdsFor, uniqueId,
+  urlLockedFor,
 } from './lib/registry.js'
 
 const PREFIX = '/x-knowledge-base'
 const JOB_LINES = 200
 const LANGUAGES = new Set(['en', 'ru'])
 const PLUGIN_DIR = fileURLToPath(new URL('.', import.meta.url))
+// One version for the package, the User-Agent and the report header.
+function pluginVersion() {
+  try {
+    return String(JSON.parse(readFileSync(join(PLUGIN_DIR, 'package.json'), 'utf8')).version || '0')
+  } catch {
+    return '0'
+  }
+}
 
 // ---------------------------------------------------------------------------
 // paths and the source registry
@@ -201,7 +210,7 @@ export function translator(language) {
 // ---------------------------------------------------------------------------
 
 function authHeaders(auth) {
-  const headers = { accept: 'application/json', 'user-agent': 'dsh-knowledge-base/1.0' }
+  const headers = { accept: 'application/json', 'user-agent': `dsh-knowledge-base/${pluginVersion()}` }
   if (auth?.token) {
     headers.authorization = 'Bearer ' + auth.token
   } else if (auth?.user) {
@@ -227,7 +236,30 @@ async function whoami(base, auth) {
   }
 }
 
-async function fetchSpaces(base, auth) {
+/** Jira projects stand where Confluence spaces stand: the container of an article. */
+async function fetchProjects(base, auth) {
+  const response = await fetch(`${base}/rest/api/2/project`, { headers: authHeaders(auth) })
+  if (!response.ok) {
+    const detail = (await response.text().catch(() => '')).slice(0, 200)
+    const error = new Error(`Jira answered ${response.status}${detail ? ': ' + detail : ''}`)
+    error.code = response.status === 401 || response.status === 403
+      ? 'error.connection.denied' : 'error.connection.http'
+    error.status = response.status
+    throw error
+  }
+  const payload = await response.json()
+  const rows = Array.isArray(payload) ? payload : (payload?.values || payload?.results || [])
+  return rows
+    .filter(row => row && row.key)
+    .map(row => ({
+      key: String(row.key),
+      name: String(row.name || row.key),
+      type: String(row.projectTypeKey || 'project'),
+    }))
+}
+
+async function fetchSpaces(base, auth, type = 'confluence') {
+  if (type === 'jira') return fetchProjects(base, auth)
   const out = []
   let start = 0
   for (let guard = 0; guard < 40; guard += 1) {
@@ -252,7 +284,31 @@ async function fetchSpaces(base, auth) {
 }
 
 /** Fail loudly when the server ignored the credentials instead of a silent empty list. */
-async function requireIdentity(base, auth) {
+async function requireIdentity(base, auth, type = 'confluence') {
+  if (type === 'jira') {
+    // Jira has no anonymous answer to `/myself`: a token it does not accept is a
+    // 401, and a 401 is a refusal, not "this account sees no projects".
+    let response
+    try {
+      response = await fetch(`${base}/rest/api/2/myself`, { headers: authHeaders(auth) })
+    } catch (error) {
+      const failure = new Error(`cannot reach ${base}: ${error?.message ?? error}`)
+      failure.code = 'error.connection.http'
+      throw failure
+    }
+    if (response.status === 401 || response.status === 403) {
+      const error = new Error('anonymous')
+      error.code = 'error.authRejected'
+      throw error
+    }
+    if (!response.ok) {
+      const error = new Error(`Jira answered ${response.status}`)
+      error.code = 'error.connection.http'
+      throw error
+    }
+    const payload = await response.json().catch(() => ({}))
+    return { type: 'known', username: String(payload?.displayName || payload?.name || '') }
+  }
   const identity = await whoami(base, auth)
   if (identity && identity.type === 'anonymous') {
     const error = new Error('anonymous')
@@ -377,12 +433,19 @@ function inspectArchive(path) {
 const jobs = new Map()
 const trackers = new Map()
 const children = new Map()
+// The file a run watches for a stop request; one per source, next to its base.
+const cancelMarkers = new Map()
 
 function idleJob(sourceId) {
   return {
     sourceId,
     state: 'idle',
     source: '',
+    type: '',
+    // The stage the engine is in: `listing`, `writing` or `indexing`. The bar
+    // alone cannot explain a long run, because the expensive part happens after
+    // the count reaches its total.
+    phase: '',
     mode: '',
     locale: '',
     startedAt: '',
@@ -392,6 +455,9 @@ function idleJob(sourceId) {
     cancelling: false,
     progress: { done: 0, total: 0, space: '', percent: null },
     lines: [],
+    // The run's own stdout: two sources may import at the same time, and a shared
+    // buffer attributed one run's counters to the other.
+    stdout: [],
     error: null,
     task: null,
     stats: null,
@@ -407,8 +473,6 @@ function trackerOf(sourceId) {
   if (!trackers.has(sourceId)) trackers.set(sourceId, new ProgressState())
   return trackers.get(sourceId)
 }
-
-let stdoutLines = []
 
 function record(job, line) {
   const text = String(line).replace(/\s+$/, '')
@@ -447,6 +511,7 @@ async function publishReport(ctx, source, run, registry) {
   const rows = [
     t('task.card.heading'),
     t('task.card.source', { source: t(`source.${run.source}`) }),
+    t('task.card.type', { type: t(`type.${run.type || 'confluence'}`) }),
     t('task.card.base', { name: source.name }),
     t('task.card.target', { target: target || '-' }),
     t('task.card.mode', { mode: t(`mode.${run.mode}`) }),
@@ -455,6 +520,7 @@ async function publishReport(ctx, source, run, registry) {
     t('task.card.added', { count: stats.added ?? 0 }),
     t('task.card.changed', { count: stats.changed ?? 0 }),
     t('task.card.deprecated', { count: stats.deprecated ?? 0 }),
+    t('task.card.revived', { count: stats.revived ?? 0 }),
     t('task.card.skipped', { count: stats.skipped ?? 0 }),
     t('task.card.result', { result }),
   ]
@@ -516,7 +582,7 @@ async function finish(ctx, sourceId, code, spawnError) {
   job.exitCode = code
   job.finishedAt = new Date().toISOString()
   job.durationMs = elapsedMs(job, Date.now())
-  job.stats = parseImportSummary(stdoutLines)
+  job.stats = parseImportSummary(job.stdout)
   if (spawnError) {
     job.error = { code: 'error.spawn', params: { detail: spawnError } }
   } else if (state === 'cancelled') {
@@ -525,6 +591,8 @@ async function finish(ctx, sourceId, code, spawnError) {
     job.error = { code: 'error.exit', params: { code: String(code) } }
   }
   job.state = state
+  // The stage describes a running engine; a finished job keeps the counters only.
+  job.phase = ''
   const finishedError = job.error
   try {
     const patch = {
@@ -553,7 +621,7 @@ async function finish(ctx, sourceId, code, spawnError) {
   job.task = { state: 'pending' }
   job.task = source
     ? await publishReport(ctx, source, {
-      state, source: job.source, mode: job.mode,
+      state, source: job.source, type: job.type, mode: job.mode,
       startedAt: job.startedAt, finishedAt: job.finishedAt, durationMs: job.durationMs,
       stats: job.stats, error: finishedError, locale: job.locale,
     }, registry)
@@ -565,28 +633,50 @@ function spawnImport(source, { mode, locale, auth }) {
   const env = { ...process.env, PYTHONIOENCODING: 'utf-8' }
   delete env.CONFLUENCE_TOKEN
   delete env.CONFLUENCE_PASSWORD
+  delete env.JIRA_TOKEN
+  delete env.JIRA_PASSWORD
+  const jira = source.type === 'jira'
+  // A stop request is a file, because Windows has no signal a handler can catch:
+  // `kill` there is TerminateProcess, which loses the whole run. The marker is
+  // cleared before every start, so a crash cannot poison the next run.
+  const cancelFile = join(source.root, '.cancel')
+  cancelMarkers.set(source.id, cancelFile)
+  try {
+    mkdirSync(source.root, { recursive: true })
+    rmSync(cancelFile, { force: true })
+  } catch {
+    /* an unwritable base will fail later with a clearer message */
+  }
   // Secrets travel through the environment, never argv (process list, logs); the
   // Basic user name is not a secret and the engine takes it as a `fetch` flag.
   if (source.source === 'api' && auth?.kind === 'bearer' && auth.token) {
-    env.CONFLUENCE_TOKEN = auth.token
+    env[jira ? 'JIRA_TOKEN' : 'CONFLUENCE_TOKEN'] = auth.token
   }
   if (source.source === 'api' && auth?.kind === 'basic' && auth.user) {
-    env.CONFLUENCE_PASSWORD = auth.password
+    env[jira ? 'JIRA_PASSWORD' : 'CONFLUENCE_PASSWORD'] = auth.password
   }
 
   if (source.source === 'api') {
     const base = normalizeBaseUrl(source.baseUrl)
     args.push('fetch', '--url', base, '--progress')
+    // Only the Jira path honours the stop marker; a Confluence pull is still ended
+    // by the process signal, which is immediate and loses the run in progress.
+    if (jira) args.push('--kind', 'jira', '--cancel-file', cancelFile)
     // Fetch's own options, after the subcommand: `--user` before `fetch` is
     // parsed as the subcommand choice and kb.py refuses to start.
     if (auth?.kind === 'basic' && auth.user) args.push('--user', auth.user)
     const spaces = source.spacesAll ? [] : (source.spaces || [])
     if (spaces.length) args.push('--spaces', spaces.join(','))
+    if (jira && String(source.jql || '').trim()) args.push('--jql', String(source.jql).trim())
     if (mode === 'incremental' && source.lastSuccess) {
       args.push('--since', String(source.lastSuccess).slice(0, 10))
     }
-    mkdirSync(join(source.root, 'raw'), { recursive: true })
-    args.push('--save-zip', join(source.root, 'raw', `api-${new Date().toISOString().replace(/[:.]/g, '-')}.zip`))
+    if (!jira) {
+      // A Confluence pull travels through an export-shaped archive; a Jira pull
+      // writes pages straight into the base, so there is nothing to keep.
+      mkdirSync(join(source.root, 'raw'), { recursive: true })
+      args.push('--save-zip', join(source.root, 'raw', `api-${new Date().toISOString().replace(/[:.]/g, '-')}.zip`))
+    }
   } else {
     args.push('import', '--zip', source.filePath, '--progress')
     const spaces = source.spacesAll ? [] : (source.spaces || [])
@@ -597,24 +687,45 @@ function spawnImport(source, { mode, locale, auth }) {
     const proc = spawn(pythonPath(), args, { env, windowsHide: true })
     children.set(source.id, proc)
     proc.on('error', error => reject(error))
+    // A child writes in chunks that need not end on a line boundary: keep the tail
+    // and prepend it, or half a `PROGRESS`/summary line is lost and the bar stalls.
+    let outTail = ''
+    let errTail = ''
+    const eat = (chunk, tail, onLine) => {
+      const lines = (tail + String(chunk)).split(/\r?\n/)
+      const rest = lines.pop()
+      for (const line of lines) if (line.trim()) onLine(line)
+      return rest
+    }
     proc.stdout.on('data', chunk => {
-      for (const line of String(chunk).split(/\r?\n/)) {
-        if (!line.trim()) continue
-        stdoutLines.push(line)
+      outTail = eat(chunk, outTail, line => {
+        jobOf(source.id).stdout.push(line)
         record(jobOf(source.id), line)
-      }
+      })
     })
     proc.stderr.on('data', chunk => {
-      for (const line of String(chunk).split(/\r?\n/)) {
-        if (!line.trim()) continue
+      errTail = eat(chunk, errTail, line => {
+        const stage = parsePhaseLine(line)
+        if (stage) {
+          jobOf(source.id).phase = stage
+          record(jobOf(source.id), line)
+          return
+        }
         if (trackerOf(source.id).push(line)) {
           jobOf(source.id).progress = trackerOf(source.id).snapshot()
-          continue
+          return
         }
         record(jobOf(source.id), line)
-      }
+      })
     })
-    proc.on('close', code => { children.delete(source.id); resolve(code ?? -1) })
+    proc.on('close', code => {
+      // Flush a summary line a killed child left without its newline.
+      if (outTail.trim()) jobOf(source.id).stdout.push(outTail)
+      children.delete(source.id)
+      cancelMarkers.delete(source.id)
+      try { rmSync(cancelFile, { force: true }) } catch { /* best effort */ }
+      resolve(code ?? -1)
+    })
   })
 }
 
@@ -640,8 +751,18 @@ async function startImport(ctx, source, { full, locale }) {
     }
     // Never start a pull the server will answer anonymously: it would import
     // nothing and report success.
-    await requireIdentity(checked.value, auth)
-    if (!source.spacesAll && (source.spaces || []).length === 0) {
+    await requireIdentity(checked.value, auth, source.type)
+    if (source.type === 'jira') {
+      // Without a project selection and without a query the Jira pass would read
+      // the whole instance, which is never what "import" should mean.
+      const scoped = source.spacesAll || (source.spaces || []).length > 0
+        || Boolean(String(source.jql || '').trim())
+      if (!scoped) {
+        const error = new Error('no scope')
+        error.code = 'error.noScope'
+        throw error
+      }
+    } else if (!source.spacesAll && (source.spaces || []).length === 0) {
       const error = new Error('no spaces')
       error.code = 'error.noSpaces'
       throw error
@@ -662,12 +783,13 @@ async function startImport(ctx, source, { full, locale }) {
   const job = idleJob(source.id)
   job.state = 'running'
   job.source = source.source
+  job.type = source.type
+  job.phase = ''
   job.mode = full ? 'full' : 'incremental'
   job.locale = LANGUAGES.has(locale) ? locale : source.locale
   job.startedAt = new Date().toISOString()
   jobs.set(source.id, job)
   trackerOf(source.id).reset()
-  stdoutLines = []
 
   spawnImport(source, { mode: job.mode, locale: job.locale, auth })
     .then(code => finish(ctx, source.id, code))
@@ -690,8 +812,20 @@ function cancelImport(sourceId) {
     error.code = 'import.notRunning'
     throw error
   }
+  const marker = cancelMarkers.get(sourceId)
+  const firstPress = !job.cancelling
+  const graceful = firstPress && marker && job.type === 'jira'
   job.cancelling = true
-  child.kill('SIGTERM')
+  if (graceful) {
+    // Stop at the next page boundary and keep what is already written. On POSIX a
+    // signal says the same thing; on Windows `kill` would be TerminateProcess and
+    // would lose the manifest, so there the marker is the only way to ask.
+    try { writeFileSync(marker, new Date().toISOString(), 'utf8') } catch { /* best effort */ }
+    if (process.platform !== 'win32') child.kill('SIGTERM')
+  } else {
+    // A second press means "now": no page boundary, no manifest.
+    child.kill('SIGTERM')
+  }
   return publicJob(sourceId)
 }
 
@@ -834,6 +968,8 @@ function publicSource(source, registry, extra = {}) {
     file: source.filePath ? fileSummary(source.filePath) : null,
     spaces: source.spaces,
     spacesAll: source.spacesAll,
+    jql: source.jql,
+    kindLocked: kindLockedFor(source),
     root: source.root,
     schedule: source.schedule,
     lastSuccess: source.lastSuccess,
@@ -881,10 +1017,12 @@ function sourceList(registry) {
   return registry.sources.map(source => ({
     id: source.id,
     name: source.name,
+    type: source.type,
     source: source.source,
     auth: source.auth,
     baseUrl: source.baseUrl,
     filePath: source.filePath,
+    jql: source.jql,
     root: source.root,
     isDefault: source.id === registry.defaultId,
     imported: Boolean(source.imported),
@@ -1222,8 +1360,10 @@ function revealExport(source, logger) {
 function exportMetadata(source) {
   return {
     name: source.name,
+    type: source.type,
     source: source.source,
     baseUrl: source.baseUrl,
+    jql: source.jql,
     spaces: source.spaces,
     spacesAll: Boolean(source.spacesAll),
     schedule: source.schedule,
@@ -1275,8 +1415,10 @@ async function importBase(registry, filePath) {
   const created = normalizeSource({
     ...blankSource(id, name),
     name,
+    type: meta.type === 'jira' ? 'jira' : 'confluence',
     source: kind,
     baseUrl,
+    jql: String(meta.jql || ''),
     spaces: Array.isArray(meta.spaces) ? meta.spaces.map(String).slice(0, 2000) : [],
     spacesAll: Boolean(meta.spacesAll),
     schedule: meta.schedule && typeof meta.schedule === 'object' ? meta.schedule : {},
@@ -1317,8 +1459,10 @@ export function registerSettingsUi(ctx) {
       return { ok: true, ...(await stateOf(ctx, source, registry)) }
     },
     async test(source, registry, body) {
-      // The page tests the kind and credentials it is showing, not the saved ones.
-      const kind = (body.source ?? source.source) === 'file' ? 'file' : 'api'
+      // The page tests the kind, the mode and the credentials it is showing, not
+      // the saved ones.
+      const type = body.type === 'jira' ? 'jira' : body.type === 'confluence' ? 'confluence' : source.type
+      const kind = type === 'jira' ? 'api' : ((body.source ?? source.source) === 'file' ? 'file' : 'api')
       if (kind === 'file') {
         const path = String(body.filePath ?? source.filePath ?? '').trim()
         const result = await inspectArchive(path)
@@ -1334,24 +1478,32 @@ export function registerSettingsUi(ctx) {
       }
       const checked = validateBaseUrl(body.baseUrl ?? source.baseUrl)
       if (!checked.ok) return failure('error.' + checked.code)
-      // Values the user just typed are tested as typed; they are not saved here.
+      // A value the user just typed is tested as typed and is not saved here; an
+      // empty field means "use the stored secret". `??` is wrong for that: the page
+      // sends its form state, and a stored password is never part of it, so the
+      // field arrives as an empty string rather than a missing key — which used to
+      // answer "save the password first" to a user who had just saved it.
       const mode = body.auth === 'basic' ? 'basic' : body.auth === 'bearer' ? 'bearer' : source.auth
       const saved = await resolveAuth(ctx, { ...source, auth: mode })
+      const typedUser = String(body.user ?? '').trim()
+      const typedPassword = String(body.password ?? '')
+      const typedToken = String(body.token ?? '').trim()
       const auth = mode === 'basic'
         ? {
-          user: String(body.user ?? saved.user ?? '').trim(),
-          password: String(body.password ?? saved.password ?? ''),
+          user: typedUser || String(saved.user || '').trim(),
+          password: typedPassword || String(saved.password || ''),
         }
-        : { token: String(body.token ?? saved.token ?? '').trim() }
-      const configured = auth.user !== undefined
+        : { token: typedToken || String(saved.token || '').trim() }
+      const configured = mode === 'basic'
         ? Boolean(auth.user && auth.password) : Boolean(auth.token)
       if (!configured) return failure(mode === 'basic' ? 'error.basicMissing' : 'error.tokenMissing')
       try {
-        const identity = await requireIdentity(checked.value, auth)
-        const spaces = await fetchSpaces(checked.value, auth)
+        const identity = await requireIdentity(checked.value, auth, type)
+        const spaces = await fetchSpaces(checked.value, auth, type)
         return {
           ok: true,
           source: 'api',
+          type,
           spaces,
           pages: 0,
           bytes: 0,
@@ -1379,8 +1531,8 @@ export function registerSettingsUi(ctx) {
       const auth = await resolveAuth(ctx, source)
       if (!auth.configured) return failure(auth.code)
       try {
-        await requireIdentity(checked.value, auth)
-        return { ok: true, source: 'api', spaces: await fetchSpaces(checked.value, auth) }
+        await requireIdentity(checked.value, auth, source.type)
+        return { ok: true, source: 'api', type: source.type, spaces: await fetchSpaces(checked.value, auth, source.type) }
       } catch (error) {
         return failure(error.code || 'error.connection', { detail: String(error.message || error).slice(0, 300) })
       }
@@ -1591,6 +1743,9 @@ export function registerSettingsUi(ctx) {
 
         if (method === 'POST' && action === '') {
           const body = await readBody(req)
+          if (kindLockedFor(source) && body.type !== undefined && String(body.type) !== source.type) {
+            return fail(res, 'error.kindLocked')
+          }
           if (urlLockedFor(source) && body.baseUrl !== undefined
             && normalizeBaseUrl(body.baseUrl) !== normalizeBaseUrl(source.baseUrl)) {
             return fail(res, 'error.baseUrlLocked')
@@ -1643,17 +1798,20 @@ export function registerSettingsUi(ctx) {
         if ((body.source ?? source.source) === 'api' && checked.value && !checked.ok) {
           return fail(res, 'error.' + checked.code)
         }
+        // A field the caller did not send keeps its current value: this route is a
+        // 1.0.0 compatibility shim, and wiping an unmentioned URL, project list or
+        // JQL would quietly empty a source it was only asked to rename.
         const updated = normalizeSource({
           ...source,
-          source: body.source === 'file' ? 'file' : 'api',
-          auth: body.auth === 'basic' ? 'basic' : 'bearer',
-          baseUrl: checked.ok ? checked.value : '',
-          filePath: String(body.filePath || '').trim(),
-          spaces: Array.isArray(body.spaces) ? body.spaces.map(String).slice(0, 2000) : [],
-          spacesAll: Boolean(body.spacesAll),
+          source: body.source === 'file' ? 'file' : body.source === 'api' ? 'api' : source.source,
+          auth: body.auth === 'basic' ? 'basic' : body.auth === 'bearer' ? 'bearer' : source.auth,
+          baseUrl: checked.value || source.baseUrl,
+          filePath: body.filePath === undefined ? source.filePath : String(body.filePath).trim(),
+          spaces: Array.isArray(body.spaces) ? body.spaces.map(String).slice(0, 2000) : source.spaces,
+          spacesAll: body.spacesAll === undefined ? source.spacesAll : Boolean(body.spacesAll),
           schedule: {
-            incrementalDays: clampInt(body.incrementalDays, 1, 3650, 7),
-            fullDays: clampInt(body.fullDays, 1, 3650, 30),
+            incrementalDays: clampInt(body.incrementalDays ?? source.schedule?.incrementalDays, 1, 3650, 7),
+            fullDays: clampInt(body.fullDays ?? source.schedule?.fullDays, 1, 3650, 30),
           },
           ...(body.name ? { name: String(body.name) } : {}),
           ...(LANGUAGES.has(body.locale) ? { locale: body.locale } : {}),

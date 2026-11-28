@@ -42,6 +42,27 @@ now excludes them, so both numbers agree.
 Yes. Archives with the earlier `confluence-kb.json` / `dsh-confluence-kb-base` marker are still
 accepted by `unpack`; an archive written by 1.0.0 uses `knowledge-base.json`.
 
+## Can Jira be imported?
+
+Yes, since 1.1.0. A Jira source reads one JQL query (or a set of projects) and turns every issue into
+an article: the issue key is the id, the project is the space, the description and comments are
+markdown, attachments are files next to the article. With neither projects nor a JQL the import
+refuses to start: the query would span the whole Jira.
+
+## The import is running, the bar reached 100%, and it does not finish. Is it hung?
+
+No. A run has two expensive halves — listing the pages and writing the articles. The counter shows
+the half that is running, and the stage is printed next to the bar: "Listing", "Writing articles",
+"Building the index". The second half restarts the counter because it counts different units. If the
+stage does not change for an hour, press Stop: the articles already written stay, and the manifest
+and index are saved.
+
+## Why is an article marked "deprecated" while its page still exists?
+
+That is how the 1.0.0 incremental pass behaved: it saw only what changed and marked everything else
+`deprecated`. 1.1.0 fixes that, and a page found in the source becomes `current` again on the next
+pass — a full import is enough. The report will show a "Restored from tombstones" line.
+
 ## Why doesn't the in-app browser log in with the plugin's credentials?
 
 The browser tab is an isolated Chromium session with its own cookies, and it rejects URLs that
@@ -57,6 +78,16 @@ and Data Center; Cloud would be a separate adapter.
 
 Imports run one at a time per source. Wait for the running job or stop it; another source can import
 in parallel.
+
+## Why does a Jira import refuse to start?
+
+A Jira source needs a project selection or a JQL (`error.noScope`): without one the query would read
+the whole instance. Tick projects, write a JQL, or tick "Every visible project".
+
+## My JQL matched nothing — is the base broken?
+
+No. A full query with no result is refused as an error precisely so that one wrong JQL cannot
+tombstone every article of the source; an incremental pass with nothing new is a success with zeros.
 
 ## Where are the credentials stored?
 

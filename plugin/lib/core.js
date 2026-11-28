@@ -16,6 +16,24 @@ export const PROGRESS_PREFIX = 'PROGRESS '
  */
 export const PROGRESS_PATTERN = /^PROGRESS (\d+)\/(\d+)(?: (\S.*))?$/
 
+/**
+ * `PHASE <name>`: the stage a long run is in.
+ *
+ * A progress bar that reached its total while the engine was still writing
+ * articles read as a hung import. The phases are `listing`, `writing` and
+ * `indexing`; an unknown name is ignored rather than shown raw.
+ */
+export const PHASE_PATTERN = /^PHASE ([a-z]+)$/
+export const PHASES = ['listing', 'writing', 'indexing']
+
+/** The phase name of one stderr line, or null when it is not a phase line. */
+export function parsePhaseLine(line) {
+  if (typeof line !== 'string') return null
+  const match = PHASE_PATTERN.exec(line.trim())
+  if (!match || !PHASES.includes(match[1])) return null
+  return match[1]
+}
+
 const DAY_MS = 24 * 60 * 60 * 1000
 
 /** Parse one stderr line into progress, or null when it is not a progress line. */
@@ -68,9 +86,9 @@ export class ProgressState {
  * Missing counters stay 0, so a failed run still produces a report.
  */
 export function parseImportSummary(lines) {
-  const stats = { added: 0, changed: 0, unchanged: 0, deprecated: 0, skipped: 0, filtered: 0 }
+  const stats = { added: 0, changed: 0, unchanged: 0, deprecated: 0, revived: 0, skipped: 0, filtered: 0 }
   for (const line of lines) {
-    const match = /^\s*(added|changed|unchanged|deprecated|skipped|filtered)\s+(\d+)\s*$/.exec(String(line))
+    const match = /^\s*(added|changed|unchanged|deprecated|revived|skipped|filtered)\s+(\d+)\s*$/.exec(String(line))
     if (match) stats[match[1]] = Number(match[2])
   }
   return stats
@@ -200,16 +218,18 @@ export function articlePath(root, rel) {
 }
 
 /**
- * The Confluence page address for one article id under a base URL.
+ * The original page or issue address for one article id under a base URL.
  *
- * The derived search index has no `source_url` column, but every page has a
- * stable `viewpage.action?pageId=` address; printing it lets the model link the
- * original so the reader can open it in a browser. A file source has no base URL
- * and yields an empty string.
+ * The derived search index has no `source_url` column, but every article has a
+ * stable address at its source: a Confluence page has
+ * `viewpage.action?pageId=`, a Jira issue has `/browse/<KEY>`. Printing it lets
+ * the model link the original so the reader can open it in a browser. A file
+ * source has no base URL and yields an empty string.
  */
-export function pageUrl(baseUrl, id) {
+export function pageUrl(baseUrl, id, type = 'confluence') {
   const base = String(baseUrl || '').trim().replace(/\/+$/, '')
   const page = String(id || '').trim()
   if (!base || !page) return ''
+  if (type === 'jira') return `${base}/browse/${encodeURIComponent(page)}`
   return `${base}/pages/viewpage.action?pageId=${encodeURIComponent(page)}`
 }

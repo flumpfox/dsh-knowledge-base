@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
-  blankSource, mergeHits, normalizeRegistry, normalizeSource, slugify, sourceIdsFor, sourcesFor,
+  blankSource, kindLockedFor, mergeHits, normalizeRegistry, normalizeSource, slugify, sourceIdsFor, sourcesFor,
   uniqueId, urlLockedFor,
 } from '../lib/registry.js'
 
@@ -134,6 +134,27 @@ test('a base URL is frozen by an import and permanently by an imported base', ()
   assert.equal(urlLockedFor(fileSource), false, 'a file source has no URL to freeze')
   assert.equal(normalizeSource({ imported: 'yes' }).imported, true, 'the flag survives storage')
   assert.equal(normalizeSource({}).imported, false, 'and defaults to false')
+})
+
+test('a kind is kept, Jira is always an API source, and the kind freezes with data', () => {
+  const jira = normalizeSource({
+    ...blankSource('ops', 'Ops'), type: 'jira', source: 'file', jql: 'project = OPS',
+  })
+  assert.equal(jira.type, 'jira')
+  assert.equal(jira.source, 'api', 'Jira has no export archive to import')
+  assert.equal(jira.jql, 'project = OPS')
+
+  const unknown = normalizeSource({ ...blankSource('x', 'X'), type: 'notion' })
+  assert.equal(unknown.type, 'confluence', 'an unknown kind falls back, never crashes')
+
+  assert.equal(kindLockedFor(normalizeSource(blankSource('a', 'A'))), false, 'a fresh source is free')
+  assert.equal(kindLockedFor(normalizeSource({ ...blankSource('b', 'B'), lastSuccess: '2026-01-01T00:00:00Z' })),
+    true, 'data exists, so the kind describes it')
+  assert.equal(kindLockedFor(normalizeSource({ ...blankSource('c', 'C'), imported: true })), true,
+    'an imported base keeps its kind even when cleared')
+  assert.equal(kindLockedFor(normalizeSource({
+    ...blankSource('d', 'D'), source: 'file', lastSuccess: '',
+  })), false)
 })
 
 test('an existing registry with no sources stays empty', () => {

@@ -2,7 +2,8 @@
 
 Английский оригинал: [README.md](README.md).
 
-Confluence → база знаний в markdown, с провенансом. Это CLI-половина: плагин DSH
+Confluence (HTML-экспорт или REST API) и Jira (REST API 2 с JQL) → база знаний в markdown, с
+провенансом. Это CLI-половина: плагин DSH
 (`../plugin`) управляет ею, скилл (`../skill`) оборачивает её для `~/.dsh/skills`, и обе
 работают с одной и той же раскладкой корпуса.
 
@@ -12,9 +13,11 @@ Confluence → база знаний в markdown, с провенансом. Э�
 ```
 engine/
   kb.py                  CLI (только стандартная библиотека, без зависимостей)
-  tests/run_tests.py     17 сквозных кейсов
+  tests/run_tests.py     30 сквозных кейсов
   tests/make_fixture.py  синтетические экспорты (в т.ч. вложение с ':' и дубликаты id)
   tests/mock_confluence.py  мок REST Confluence 8.x (Bearer/Basic, пагинация, CQL, задержка)
+  tests/mock_jira.py     мок REST API 2 Jira (подмножество JQL, пагинация, renderedFields,
+                         обрезанная загрузка)
 ```
 
 ## Команды
@@ -23,10 +26,10 @@ engine/
 kb.py [--version]
 kb.py [--kb DIR] import  --zip FILE [--base-url URL] [--spaces KEYS] [--progress] [--dry-run]
 kb.py [--kb DIR] inspect --zip FILE [--json]
-kb.py [--kb DIR] fetch   --url URL (--token T | --user U --password P) [--spaces KEYS]
-                         [--space-type global|personal|all] [--since YYYY-MM-DD]
-                         [--no-attachments] [--save-zip FILE] [--list-spaces]
-                         [--progress] [--insecure] [--dry-run]
+kb.py [--kb DIR] fetch   --url URL (--token T | --user U --password P) [--kind confluence|jira]
+                         [--jql JQL] [--spaces KEYS] [--space-type global|personal|all]
+                         [--since YYYY-MM-DD] [--no-attachments] [--save-zip FILE] [--list-spaces]
+                         [--progress] [--cancel-file FILE] [--insecure] [--dry-run]
 kb.py [--kb DIR] index | search "terms" [-n N] [--space S] [--status S] | get ID
                  | audit [--months N] [--json] | stats
                  | pack --out FILE [--meta FILE] [--progress] [--json]
@@ -50,11 +53,20 @@ kb.py [--kb DIR] index | search "terms" [-n N] [--space S] [--status S] | get ID
   сравниваются друг с другом. `body.view` — это отрендеренный самим Confluence HTML, так что
   обработка макросов совпадает с zip-путём. Запросы идут последовательно, с экспоненциальной
   паузой при 429/5xx.
+- **`fetch --kind jira`** обходит один JQL-запрос (`/rest/api/2/search`, 50 задач на запрос, с
+  `expand=renderedFields`), сбрасывает список в `raw/jira-<stamp>-<pid>.jsonl` и пишет каждую
+  задачу статьёй прямо в базу — zip-архива нет, и `raw/` после запуска не остаётся. Ключ задачи —
+  id статьи, проект — пространство, ссылки между задачами становятся локальными, если цель попала
+  в тот же проход. `--jql` добавляет условия, `--spaces` называет проекты, а запрос без ограничений —
+  `created >= "1970-01-01"`, потому что парсер периодов Jira не принимает пятизначные периоды.
+  Пустой полный запрос — ошибка (он пометил бы базу удалённой), пустое окно `--since` — успех с
+  нулями. Креды берутся из `JIRA_TOKEN` / `JIRA_PASSWORD` (или из имён `CONFLUENCE_*`).
 - **`--progress`** (для import и fetch) печатает в stderr строки `PROGRESS <done>/<total> <space>`,
   по одной на страницу; `total` — это число страниц в архиве или сумма `totalSize` CQL-поиска
   страниц. Confluence Server не отдаёт `totalSize` в обычном листинге `/rest/api/content`,
   поэтому `fetch` спрашивает счётчик у `/rest/api/content/search`, а обычный листинг держит
-  только запасным вариантом. Страница настроек DSH разбирает ровно этот формат.
+  только запасным вариантом. `PHASE listing|writing|indexing` помечает стадию длинного запуска, и
+  страница настроек DSH показывает её рядом с полосой. Страница разбирает ровно эти форматы.
 
 - **`pack`** пишет переносимый архив одной базы: статьи, `MANIFEST.jsonl`, `kb.sqlite`,
   вложения и `knowledge-base.json` с `"format": "dsh-knowledge-base-base"` и публичными
@@ -73,14 +85,17 @@ kb.py [--kb DIR] index | search "terms" [-n N] [--space S] [--status S] | get ID
   MANIFEST.jsonl               строка на страницу: id, hash, даты, сигналы
   kb.sqlite                    индекс FTS5 (производный: можно удалять, пересобирается)
   <space>/<title-slug>--<id>.md
-  attachments/<pageId>/...
+  attachments/<pageId>/...      у задачи Jira вложение лежит в attachments/<ключ>/
+  raw/api-<stamp>.zip          загрузка Confluence хранит экспорт, из которого импортировала
   raw/<stamp>-<ziphash>/       распакованный экспорт, из которого пришёл импорт
+  raw/jira-<stamp>-<pid>.jsonl список задач Jira, пока идёт запуск; удаляется по завершении
+  .cancel                      запрос остановки: пишет host, удаляет движок
 ```
 
 Frontmatter статьи:
 
 ```yaml
-id: 101                     # id страницы Confluence (стабилен при переименованиях)
+id: 101                     # id страницы Confluence или ключ задачи Jira (стабилен при переименованиях)
 title: Настройка Patroni в двух ЦОД
 space: DBA
 source_url: https://confluence.../pages/viewpage.action?pageId=101
@@ -129,9 +144,11 @@ review_after: 2025-09-10    # дата источника + 6 месяцев, а
 python engine\tests\run_tests.py
 ```
 
-17 кейсов на синтетических экспортах и моке Confluence: разбор, удаление шума, макросы, таблицы,
+30 кейсов на синтетических экспортах и двух моках: разбор, удаление шума, макросы, таблицы,
 идемпотентный повторный импорт, выживание рукописных пометок, изменённые и исчезнувшие страницы,
-поиск, аудит, старый экспорт без метаданных `ajs-*`, windows-1251, REST-мок (Bearer и Basic,
-пагинация, CQL, вложения), `--progress` на обоих путях, `inspect` и его коды ошибок, сужение
-`--spaces`, переносимые имена файлов, дубликаты `id` и совпадение копии движка в скилле с этим
-файлом.
+поиск, аудит, старый экспорт без метаданных `ajs-*`, windows-1251, мок Confluence (Bearer и Basic,
+пагинация, CQL, вложения), мок Jira (проекты, JQL, инкрементальный проход, отказ по запросу,
+обрезанная загрузка, `--no-attachments`, `--dry-run`, пагинация), `--progress` и `PHASE` на обоих
+путях, `inspect` и его коды ошибок, сужение `--spaces`, переносимые имена файлов, дубликаты `id`,
+переименование с сохранением frontmatter, отменённый поток, возвращённую из tombstone статью,
+ожидающий запрос остановки и совпадение копии движка в скилле с этим файлом.

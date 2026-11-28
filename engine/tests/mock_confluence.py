@@ -31,8 +31,8 @@ PNG = bytes.fromhex(
 )
 
 SPACES = [
-    {"key": "DBA", "name": "Databases"},
-    {"key": "OPS", "name": "Operations"},
+    {"key": "DBA", "name": "Databases", "type": "global"},
+    {"key": "OPS", "name": "Operations", "type": "global"},
 ]
 
 BODY_1001 = """<h2>Кластер Patroni</h2>

@@ -31,16 +31,20 @@ import argparse
 import base64
 import datetime as dt
 import hashlib
+import http.client
 import json
 import os
 import posixpath
 import re
 import shutil
+import signal
 import sqlite3
 import ssl
 import sys
 import tempfile
+import threading
 import time
+import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -58,7 +62,7 @@ except Exception:
 # constants
 # --------------------------------------------------------------------------
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 
 VOID = {
     "area", "base", "br", "col", "embed", "hr", "img", "input", "link",
@@ -129,6 +133,13 @@ EN_MONTHS = {
 FM_PRESERVE = ("status", "owner", "review_after", "tags", "notes",
                "supersedes", "superseded_by", "volatile", "pin")
 
+#: The note the tombstone pass writes. A page that is back in the source gets this
+#: text removed; any other note is the author's and stays.
+GONE_NOTES = (
+    "Source page no longer present in the export.",
+    "Source issue no longer matches the query.",
+)
+
 # bump when the search index layout or its text preprocessing changes
 FTS_VERSION = 3
 
@@ -196,6 +207,76 @@ class Progress:
 
 
 NO_PROGRESS = Progress(False)
+
+# --------------------------------------------------------------------------
+# cancellation
+# --------------------------------------------------------------------------
+
+#: Set by the SIGTERM handler. A long import finishes the page it is on, writes
+#: the manifest for everything already on disk and exits; a second signal kills
+#: the process the old way.
+CANCEL = threading.Event()
+
+#: A file the Host creates to ask for a stop. Signals do not exist on Windows —
+#: `kill` there is TerminateProcess, which no handler can intercept — so the
+#: cross-platform way to stop a run is to look for this file between pages.
+CANCEL_FILE: Path | None = None
+
+
+class PartialStream(RuntimeError):
+    """Raised inside a page iterator when a cancel stops the run before the end."""
+
+
+def cancelled() -> bool:
+    if CANCEL.is_set():
+        return True
+    return bool(CANCEL_FILE is not None and CANCEL_FILE.exists())
+
+
+def clear_cancel_file() -> None:
+    """Remove the stop request this run obeyed, so the next one is not stopped by it."""
+    if CANCEL_FILE is None:
+        return
+    try:
+        CANCEL_FILE.unlink()
+    except OSError:
+        pass
+
+
+def install_cancel_handler(cancel_file: str | Path | None = None) -> None:
+    """Make a run stoppable without losing what it already wrote.
+
+    The Host asks for a stop in whichever way the platform allows: by creating a
+    marker file, and on POSIX also with SIGTERM. Either way the run stops at the
+    next page boundary, writes the manifest, `INDEX.md` and the FTS index for what
+    is done, and reports itself as cancelled. On Windows a signal would kill the
+    process outright, before any of that could happen, which is why the marker
+    exists.
+    """
+    global CANCEL_FILE
+    if cancel_file:
+        CANCEL_FILE = Path(cancel_file)
+
+    def handler(signum, frame):
+        if CANCEL.is_set():
+            raise SystemExit(130)
+        CANCEL.set()
+        print("cancel requested: stopping after the current page", file=sys.stderr, flush=True)
+
+    try:
+        signal.signal(signal.SIGTERM, handler)
+    except (ValueError, OSError, AttributeError):
+        # Not the main thread, or a platform without SIGTERM: the marker still works.
+        pass
+
+
+def phase(name: str) -> None:
+    """Announce the stage of a long run: `PHASE <name>` on stderr.
+
+    The Host shows it next to the progress bar, because a bar that reached its
+    total while articles are still being written reads as a hung import.
+    """
+    print(f"PHASE {name}", file=sys.stderr, flush=True)
 
 
 # --------------------------------------------------------------------------
@@ -386,12 +467,16 @@ def dedent_block(raw: str) -> str:
 
 
 class Renderer:
-    def __init__(self, id_map: dict, page_id: str, attachments: dict, page_rel: str = ""):
+    def __init__(self, id_map: dict, page_id: str, attachments: dict, page_rel: str = "",
+                 origin: str = "confluence"):
         self.id_map = id_map          # source page id -> relative md path
         self.page_id = page_id
         self.page_rel = page_rel      # this article's path inside the KB
         self.attachments = set(attachments)  # absolute-ish member names
         self.used_attachments = set()
+        # Scheme of the placeholder a link that has no local counterpart keeps:
+        # `confluence:pageId=…` for a wiki page, `jira:/browse/…` for an issue.
+        self.origin = origin
 
     # ---- helpers -------------------------------------------------------
     def is_noise(self, n: Node) -> bool:
@@ -479,6 +564,11 @@ class Renderer:
         return f"[{text}]({target})"
 
     def resolve_href(self, href: str) -> str:
+        # An absolute address is already usable: keep it. Rewriting one used to turn
+        # a wiki link into `confluence:/browse/…`, and a Jira link in a wiki page into
+        # a placeholder that nothing resolves.
+        if href.startswith(("http://", "https://", "mailto:")):
+            return href
         m = re.search(r"pageId=(\d+)", href)
         pid = m.group(1) if m else None
         if not pid:
@@ -488,15 +578,22 @@ class Renderer:
             rel = self.id_map.get(pid)
             if rel:
                 return self.rel_link(rel)
-            return f"confluence:pageId={pid}"
+            return f"{self.origin}:pageId={pid}"
         if pid == self.page_id:
             return ""
-        if href.startswith(("http://", "https://", "mailto:")):
-            return href
+        # A Jira issue key is the page id of a Jira source, so an issue link
+        # becomes a local link the same way a wiki page link does.
+        issue = re.search(r"/browse/([A-Za-z][A-Za-z0-9_]*-\d+)", href)
+        if issue:
+            key = issue.group(1)
+            if key == self.page_id:
+                return ""
+            rel = self.id_map.get(key)
+            return self.rel_link(rel) if rel else f"{self.origin}:/browse/{key}"
         if href.startswith("/"):
             # server-side action links (createpage.action, download attachments…)
             # have no local counterpart; mark instead of pretending they resolve
-            return "confluence:" + href
+            return f"{self.origin}:" + href
         return href
 
     def rel_link(self, target_rel: str) -> str:
@@ -516,7 +613,8 @@ class Renderer:
         low = clean.lower()
         if "emoticon" in n.cls.lower() or "icons/" in low:
             return alt
-        m = re.search(r"(?:^|/)(?:download/)?(?:attachments|thumbnails)/(\d+)/(.+)$", clean, re.I)
+        m = re.search(r"(?:^|/)(?:download/)?(?:attachments|thumbnails)/([A-Za-z0-9._-]+)/(.+)$", clean,
+                      re.I)
         if m:
             pid = m.group(1)
             # Confluence URL-encodes the title in the src ("%3A" for a colon) and
@@ -1158,31 +1256,59 @@ def export_space_map(root: Path) -> dict[str, str]:
     return found
 
 
-def cmd_import(args) -> int:
-    kb = Path(args.kb).expanduser()
-    L = kb_layout(kb)
-    zip_path = Path(args.zip)
-    if not zip_path.exists():
-        print(f"error: no such archive: {zip_path}", file=sys.stderr)
-        return 2
-    progress = Progress(bool(getattr(args, "progress", False)))
+def recover_manifest(kb: Path) -> dict:
+    """Rebuild manifest rows from the articles themselves.
 
-    stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
-    digest = hashlib.sha1(zip_path.read_bytes()).hexdigest()[:8]
-    raw_dir = L["raw"] / f"{stamp}-{digest}"
-    if raw_dir.exists():          # same archive re-imported: start clean
-        shutil.rmtree(raw_dir)
-    extract_zip(zip_path, raw_dir)
-    root = export_root(raw_dir)
-    space_key, space_name = export_space(root)
-    stamps = {}
-    sp = raw_dir / ".zipstamps.json"
-    if sp.exists():
-        stamps = json.loads(sp.read_text(encoding="utf-8"))
+    A run can die before it writes `MANIFEST.jsonl` — a hard kill, a full disk —
+    and the next import would then treat every article as new and rewrite it.
+    Frontmatter carries what a row needs (id, title, space, source URL, both
+    dates, status and the body hash), so the rows are reconstructed and the next
+    diff is a diff again.
+    """
+    rows: dict[str, dict] = {}
+    for md in sorted(iter_articles(kb)):
+        try:
+            fm, body = fm_parse(md.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError):
+            continue
+        pid = str(fm.get("id") or "")
+        if not pid or pid in rows:
+            continue
+        digest = str(fm.get("content_hash") or "") or \
+            hashlib.sha256(body.rstrip("\n").encode("utf-8")).hexdigest()[:16]
+        rows[pid] = {
+            "id": pid,
+            "title": str(fm.get("title") or ""),
+            "space": str(fm.get("space") or ""),
+            "path": md.relative_to(kb).as_posix(),
+            "source_url": str(fm.get("source_url") or ""),
+            "source_updated": str(fm.get("source_updated") or "unknown"),
+            "zip_stamp": "",
+            "ingested": str(fm.get("ingested") or ""),
+            "hash": digest,
+            "status": str(fm.get("status") or "current"),
+            "signals": signal_counts(body),
+        }
+    if rows:
+        print(f"manifest missing: recovered {len(rows)} rows from the articles", file=sys.stderr)
+    return rows
 
-    prev = load_manifest(L["manifest"])
-    today = dt.date.today().isoformat()
 
+def page_rel(space: str, title: str, pid: str) -> str:
+    """Stable path of one article inside the base: a space folder, title and id."""
+    return f"{space_slug(space)}/{slugify(title)}--{pid}.md"
+
+
+def collect_export_pages(root: Path, raw_dir: Path, space_key: str, space_name: str,
+                         base_url: str, stamps: dict, progress: Progress):
+    """Read every page of an extracted export into the shared page record.
+
+    The record — `id`, `space`, `title`, `url`, `source_updated`, `label` and a
+    markdown `body` — is the only thing the writer needs, so a REST adapter that
+    fills it directly lands in exactly the same base. The HTML export produces
+    the body separately: a page may link to any other page, and every relative
+    path has to be resolved before rendering.
+    """
     html_files = [p for p in root.rglob("*.html")
                   if p.name.lower() not in ("index.html", "toc.html")]
     html_files.sort(key=lambda p: str(p))
@@ -1232,15 +1358,301 @@ def cmd_import(args) -> int:
             title = hp.stem
         pages.append({
             "path": hp, "dom": dom, "root": cr, "id": pid, "space": space,
-            "title": title or hp.stem,
-            "url": canonical_url(dom) or (f"{args.base_url.rstrip('/')}/pages/viewpage.action?pageId={pid}"
-                                          if args.base_url else ""),
+            "title": title or hp.stem, "label": hp.name,
+            "url": canonical_url(dom) or (f"{base_url.rstrip('/')}/pages/viewpage.action?pageId={pid}"
+                                          if base_url else ""),
             # Only a date printed inside the page counts. A zip timestamp is the
             # export date, not the page date, so it is kept separately.
             "source_updated": find_date(dom),
             "zip_stamp": stamps.get(hp.name, ""),
         })
+    return pages, skipped
 
+
+def export_page_body(page: dict, id_map: dict) -> str:
+    """Markdown body of one HTML-export page, with links resolved by `id_map`."""
+    renderer = Renderer(id_map, page["id"], set(), page["rel"])
+    body = renderer.blocks(page["root"]).strip()
+    body = re.sub(r"\n{3,}", "\n\n", body)
+    # markdown-macro pages repeat the page title as a leading H1
+    head, sep, rest = body.partition("\n")
+    if head.startswith("# ") and sep:
+        same = re.sub(r"\s+", " ", head[2:]).strip().lower() == \
+               re.sub(r"\s+", " ", page["title"]).strip().lower()
+        if same:
+            body = rest.lstrip("\n")
+    return body
+
+
+def copy_export_attachments(root: Path, kb: Path) -> None:
+    """Copy an archive's attachment folders into the base, once per file."""
+    for att_dir in root.rglob("attachments"):
+        if not att_dir.is_dir():
+            continue
+        for src in att_dir.rglob("*"):
+            if not src.is_file():
+                continue
+            rel = Path("attachments") / src.relative_to(att_dir)
+            dst = kb / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            if not dst.exists() or dst.stat().st_size != src.stat().st_size:
+                shutil.copy2(src, dst)
+
+
+def write_pages(kb: Path, L: dict, pages, all_ids: set | None = None, *, partial: bool = False,
+                prev: dict | None = None, today: str = "", dry_run: bool = False,
+                skipped: list | None = None, filtered: int = 0, url_of=None,
+                gone_note: str = "Source page no longer present in the export.") -> dict:
+    """Write page records into a base: diff, frontmatter, manifest, index.
+
+    This is the one writer every source shares, so Confluence HTML exports, a
+    Jira query and any later adapter produce the same corpus: one file per page
+    id, hand-maintained frontmatter preserved, unchanged bodies left byte-identical,
+    pages that disappeared tombstoned instead of deleted.
+
+    `pages` may be any iterable, including a generator that renders each page as
+    the writer asks for it: a large source then writes articles as it goes instead
+    of holding thousands of them in memory and writing them after the last network
+    call. With `all_ids=None` the writer collects the ids it saw itself; `partial`
+    says the run looked at only part of the source (an incremental `--since` pass),
+    and then nothing is tombstoned at all. A cancel in the middle of a streamed run
+    raises `PartialStream`: the manifest and index still describe what is on disk,
+    and the tombstone pass is skipped for the same reason as `partial`.
+    """
+    prev = load_manifest(L["manifest"]) if prev is None else prev
+    if not prev:
+        # A run killed before it wrote the manifest leaves articles nobody can
+        # diff against; their frontmatter carries every field the row needs.
+        prev = recover_manifest(kb)
+    # A page always carries a source URL; a reader that has none gets a neutral
+    # placeholder rather than an empty frontmatter field.
+    url_of = url_of or (lambda p: p.get("url") or f"source:{p['id']}")
+    # What the base held before this run: the tombstone pass compares against it,
+    # not against the rows this run is about to add.
+    before = dict(prev)
+    today = today or dt.date.today().isoformat()
+    skipped = [] if skipped is None else skipped
+    stats = {"added": 0, "changed": 0, "unchanged": 0, "deprecated": 0, "revived": 0,
+             "skipped": len(skipped), "filtered": filtered, "duplicates": 0}
+
+    # One file per page id. A base accumulates files from several imports, and an
+    # id can already sit under another title (an older import, an export that
+    # repeats an id). The index has one row per id, so the importer keeps the
+    # file it is about to write and removes the stale twin.
+    existing_by_id: dict[str, list[Path]] = {}
+    for md in iter_articles(kb):
+        pid = str(_frontmatter_head(md).get("id") or "")
+        if pid:
+            existing_by_id.setdefault(pid, []).append(md)
+    written_ids: dict[str, Path] = {}
+
+    def drop_stale_twins(pid: str, keep: Path, ignore: Path | None = None) -> None:
+        for other in existing_by_id.get(pid, []):
+            if other == keep or other == ignore or not other.exists():
+                continue
+            try:
+                other.unlink()
+                stats["duplicates"] += 1
+            except OSError:
+                pass
+        previous = written_ids.get(pid)
+        if previous is not None and previous != keep and previous.exists():
+            try:
+                previous.unlink()
+                stats["duplicates"] += 1
+            except OSError:
+                pass
+        written_ids[pid] = keep
+
+    seen: set[str] = set()
+    flushed = 0
+    complete = True
+    phase("writing")
+    iterator = iter(pages)
+    try:
+        while True:
+            try:
+                p = next(iterator)
+            except StopIteration:
+                break
+            except PartialStream:
+                # A cancel in the middle of a streamed source: everything written so
+                # far is a consistent prefix, and the manifest must say so.
+                complete = False
+                print("stopped early: the manifest describes what is already written",
+                      file=sys.stderr)
+                break
+            seen.add(p["id"])
+            body = p.get("body") or ""
+            if not body.strip():
+                stats["skipped"] += 1
+                skipped.append((p.get("label") or p["id"], "empty after render"))
+                continue
+
+            rel = p["rel"]
+            out_path = kb / rel
+            digest = hashlib.sha256(body.encode("utf-8")).hexdigest()[:16]
+            old = prev.get(p["id"])
+            old_path = kb / old["path"] if old and old.get("path") else None
+
+            # Preserve hand-maintained fields from an existing file *before* anything
+            # is removed: a retitled page (a changed Jira summary) moves to a new path,
+            # and its notes, status and owner must survive that move.
+            keep = {}
+            existing = old_path if old_path and old_path.exists() else (out_path if out_path.exists() else None)
+            if existing:
+                fm, _ = fm_parse(existing.read_text(encoding="utf-8"))
+                for k in FM_PRESERVE:
+                    if k in fm and fm[k] not in ("", None):
+                        keep[k] = fm[k]
+
+            # Keep exactly one file for this page id. The old path of this id is a
+            # rename, not a twin: it is skipped here and removed after the move.
+            if not dry_run:
+                drop_stale_twins(p["id"], out_path, old_path)
+                if existing and old_path and existing != out_path and old_path.exists() and old_path != out_path:
+                    try:
+                        old_path.unlink()
+                    except OSError:
+                        pass
+
+            same = old is not None and old.get("hash") == digest and out_path.exists()
+            if same:
+                # Body unchanged: leave the file alone so hand-written notes survive.
+                stats["unchanged"] += 1
+                row = dict(old)
+                row["title"] = p["title"]
+                row["space"] = p["space"]
+                row["source_updated"] = p["source_updated"] or old.get("source_updated", "unknown")
+                new_url = p["url"] or url_of(p)
+                # The page is in the source at this moment, so it is not gone. A 1.0.0
+                # incremental pass tombstoned the pages it did not ask for and nothing
+                # brought them back; presence now wins over the stale mark.
+                revived = old.get("status") == "deprecated"
+                if revived:
+                    stats["revived"] += 1
+                    row["status"] = "current"
+                if old.get("source_url") != new_url or revived:
+                    # Metadata only: the body is unchanged, so the file keeps its body.
+                    fm_old, txt = fm_parse(out_path.read_text(encoding="utf-8"))
+                    fm_old["source_url"] = new_url
+                    if revived:
+                        fm_old["status"] = "current"
+                        fm_old.pop("deprecated_on", None)
+                        if fm_old.get("notes") in GONE_NOTES:
+                            fm_old.pop("notes", None)
+                    if not dry_run:
+                        out_path.write_text(fm_dump(fm_old) + "\n\n" + txt, encoding="utf-8")
+                    row["source_url"] = new_url
+                prev[p["id"]] = row
+                continue
+            stats["changed" if old else "added"] += 1
+
+            status = keep.get("status") or p.get("status") or "current"
+            if status == "deprecated":
+                status = "current"
+                keep.pop("status", None)
+
+            fm = {
+                "id": p["id"],
+                "title": p["title"],
+                "space": p["space"],
+                "source_url": p["url"] or url_of(p),
+                "source_updated": p["source_updated"] or "unknown",
+                "ingested": today,
+                "status": status,
+                "content_hash": digest,
+            }
+            if keep.get("tags"):
+                fm["tags"] = keep["tags"]
+            if keep.get("volatile"):
+                fm["volatile"] = keep["volatile"]
+            elif status != "deprecated":
+                fm["review_after"] = keep.get("review_after") or _default_review(p["source_updated"] or today)
+            for extra in ("owner", "notes", "supersedes", "superseded_by", "review_after", "pin"):
+                if keep.get(extra):
+                    fm[extra] = keep[extra]
+            if status == "current" and fm.get("notes") in GONE_NOTES:
+                fm.pop("notes", None)
+
+            if not dry_run:
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                out_path.write_text(fm_dump(fm) + "\n\n" + body + "\n", encoding="utf-8")
+
+            prev[p["id"]] = {
+                "id": p["id"], "title": p["title"], "space": p["space"], "path": rel,
+                "source_url": fm["source_url"], "source_updated": fm["source_updated"],
+                "zip_stamp": p.get("zip_stamp", ""),
+                "ingested": today, "hash": digest, "status": status,
+                "signals": signal_counts(body),
+            }
+            if not dry_run and len(written_ids) - flushed >= 1000:
+                flushed = len(written_ids)
+                write_manifest(L["manifest"], prev)
+        # pages gone from the source: tombstone, never delete
+        if partial:
+            # A partial view of the source (`--since`) says nothing about the pages it
+            # did not ask for, so it must never mark them gone.
+            print("tombstones: skipped (this run looked at part of the source)", file=sys.stderr)
+        elif not complete:
+            print("tombstones: skipped (the run stopped before the source was exhausted)",
+                  file=sys.stderr)
+        else:
+            known = seen if all_ids is None else all_ids
+            for pid, row in before.items():
+                if pid in known:
+                    continue
+                fpath = kb / row.get("path", "")
+                if fpath.exists():
+                    fm, body = fm_parse(fpath.read_text(encoding="utf-8"))
+                    if fm.get("status") != "deprecated":
+                        fm["status"] = "deprecated"
+                        fm["deprecated_on"] = today
+                        fm["notes"] = gone_note
+                        if not dry_run:
+                            fpath.write_text(fm_dump(fm) + "\n\n" + body, encoding="utf-8")
+                        stats["deprecated"] += 1
+                if pid in prev:
+                    prev[pid]["status"] = "deprecated"
+    finally:
+        # Whatever happened, what is on disk is described and reported: a crash
+        # must not leave articles that no manifest knows about.
+        if not dry_run:
+            write_manifest(L["manifest"], prev)
+        _print_report(stats, skipped, kb if not dry_run else None)
+        if not dry_run:
+            # Whatever happened, articles on disk are searchable: a run that dies
+            # after writing them must not leave them outside the index.
+            phase("indexing")
+            build_index(kb, prev)
+            build_fts(kb, prev)
+    return stats
+
+
+def cmd_import(args) -> int:
+    kb = Path(args.kb).expanduser()
+    L = kb_layout(kb)
+    zip_path = Path(args.zip)
+    if not zip_path.exists():
+        print(f"error: no such archive: {zip_path}", file=sys.stderr)
+        return 2
+    progress = Progress(bool(getattr(args, "progress", False)))
+
+    stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    digest = hashlib.sha1(zip_path.read_bytes()).hexdigest()[:8]
+    raw_dir = L["raw"] / f"{stamp}-{digest}"
+    if raw_dir.exists():          # same archive re-imported: start clean
+        shutil.rmtree(raw_dir)
+    extract_zip(zip_path, raw_dir)
+    root = export_root(raw_dir)
+    space_key, space_name = export_space(root)
+    stamps = {}
+    sp = raw_dir / ".zipstamps.json"
+    if sp.exists():
+        stamps = json.loads(sp.read_text(encoding="utf-8"))
+
+    pages, skipped = collect_export_pages(root, raw_dir, space_key, space_name,
+                                          args.base_url, stamps, progress)
     if not pages:
         print("error: no Confluence pages found in archive", file=sys.stderr)
         return 3
@@ -1263,181 +1675,28 @@ def cmd_import(args) -> int:
     # stable relative paths, resolved before rendering (for cross-links)
     id_map = {}
     for p in pages:
-        rel = f"{space_slug(p['space'])}/{slugify(p['title'])}--{p['id']}.md"
-        p["rel"] = rel
-        id_map[p["id"]] = rel
+        p["rel"] = page_rel(p["space"], p["title"], p["id"])
+        id_map[p["id"]] = p["rel"]
 
-    manifest = dict(prev)
-    stats = {"added": 0, "changed": 0, "unchanged": 0, "deprecated": 0,
-             "skipped": len(skipped), "filtered": filtered, "duplicates": 0}
-    written = []
-
-    # One file per page id. A base accumulates files from several imports, and an
-    # id can already sit under another title (an older import, an export that
-    # repeats an id). The index has one row per id, so the importer keeps the
-    # file it is about to write and removes the stale twin.
-    existing_by_id: dict[str, list[Path]] = {}
-    for md in iter_articles(kb):
-        pid = str(_frontmatter_head(md).get("id") or "")
-        if pid:
-            existing_by_id.setdefault(pid, []).append(md)
-    written_ids: dict[str, Path] = {}
-
-    def drop_stale_twins(pid: str, keep: Path) -> None:
-        for other in existing_by_id.get(pid, []):
-            if other == keep or not other.exists():
-                continue
-            try:
-                other.unlink()
-                stats["duplicates"] += 1
-            except OSError:
-                pass
-        previous = written_ids.get(pid)
-        if previous is not None and previous != keep and previous.exists():
-            try:
-                previous.unlink()
-                stats["duplicates"] += 1
-            except OSError:
-                pass
-        written_ids[pid] = keep
-
-    # attachments (copy once) — an archive may hold several space folders
-    for att_dir in root.rglob("attachments"):
-        if not att_dir.is_dir():
-            continue
-        for src in att_dir.rglob("*"):
-            if not src.is_file():
-                continue
-            rel = Path("attachments") / src.relative_to(att_dir)
-            dst = kb / rel
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            if not dst.exists() or dst.stat().st_size != src.stat().st_size:
-                shutil.copy2(src, dst)
+    copy_export_attachments(root, kb)
 
     for p in selected_pages:
-        renderer = Renderer(id_map, p["id"], set(), p["rel"])
-        body = renderer.blocks(p["root"]).strip()
-        body = re.sub(r"\n{3,}", "\n\n", body)
-        # markdown-macro pages repeat the page title as a leading H1
-        head, sep, rest = body.partition("\n")
-        if head.startswith("# ") and sep:
-            same = re.sub(r"\s+", " ", head[2:]).strip().lower() == \
-                   re.sub(r"\s+", " ", p["title"]).strip().lower()
-            if same:
-                body = rest.lstrip("\n")
-        if not body.strip():
-            stats["skipped"] += 1
-            skipped.append((p["path"].name, "empty after render"))
-            continue
+        p["body"] = export_page_body(p, id_map)
 
-        rel = p["rel"]
-        out_path = kb / rel
-        digest = hashlib.sha256(body.encode("utf-8")).hexdigest()[:16]
-        old = prev.get(p["id"])
-        old_path = kb / old["path"] if old and old.get("path") else None
-
-        # Keep exactly one file for this page id before writing.
-        if not args.dry_run:
-            drop_stale_twins(p["id"], out_path)
-
-        # preserve hand-maintained fields from an existing file
-        keep = {}
-        existing = old_path if old_path and old_path.exists() else (out_path if out_path.exists() else None)
-        if existing:
-            fm, _ = fm_parse(existing.read_text(encoding="utf-8"))
-            for k in FM_PRESERVE:
-                if k in fm and fm[k] not in ("", None):
-                    keep[k] = fm[k]
-            if existing != out_path and old_path and old_path.exists() and old_path != out_path:
-                try:
-                    old_path.unlink()
-                except OSError:
-                    pass
-
-        same = old is not None and old.get("hash") == digest and out_path.exists()
-        if same:
-            # Body unchanged: leave the file alone so hand-written notes survive.
-            stats["unchanged"] += 1
-            row = dict(old)
-            row["title"] = p["title"]
-            row["space"] = p["space"]
-            row["source_updated"] = p["source_updated"] or old.get("source_updated", "unknown")
-            new_url = p["url"] or f"confluence:pageId={p['id']}"
-            if old.get("source_url") != new_url:
-                # Base URL corrected since the first import: metadata only.
-                fm_old, txt = fm_parse(out_path.read_text(encoding="utf-8"))
-                fm_old["source_url"] = new_url
-                if not args.dry_run:
-                    out_path.write_text(fm_dump(fm_old) + "\n\n" + txt, encoding="utf-8")
-                row["source_url"] = new_url
-            manifest[p["id"]] = row
-            continue
-        stats["changed" if old else "added"] += 1
-
-        status = keep.get("status") or p.get("status") or "current"
-        if status == "deprecated":
-            status = "current"
-            keep.pop("status", None)
-
-        fm = {
-            "id": p["id"],
-            "title": p["title"],
-            "space": p["space"],
-            "source_url": p["url"] or f"confluence:pageId={p['id']}",
-            "source_updated": p["source_updated"] or "unknown",
-            "ingested": today,
-            "status": status,
-            "content_hash": digest,
-        }
-        if keep.get("tags"):
-            fm["tags"] = keep["tags"]
-        if keep.get("volatile"):
-            fm["volatile"] = keep["volatile"]
-        elif status != "deprecated":
-            fm["review_after"] = keep.get("review_after") or _default_review(p["source_updated"] or today)
-        for extra in ("owner", "notes", "supersedes", "superseded_by", "review_after", "pin"):
-            if keep.get(extra):
-                fm[extra] = keep[extra]
-
-        if not args.dry_run:
-            out_path.parent.mkdir(parents=True, exist_ok=True)
-            out_path.write_text(fm_dump(fm) + "\n\n" + body + "\n", encoding="utf-8")
-            written.append(rel)
-
-        row = {
-            "id": p["id"], "title": p["title"], "space": p["space"], "path": rel,
-            "source_url": fm["source_url"], "source_updated": fm["source_updated"],
-            "zip_stamp": p.get("zip_stamp", ""),
-            "ingested": today, "hash": digest, "status": status,
-            "signals": signal_counts(body),
-        }
-        manifest[p["id"]] = row
-
-    # pages gone from the export: tombstone, never delete
-    current_ids = {p["id"] for p in pages}
-    for pid, row in prev.items():
-        if pid in current_ids:
-            continue
-        fpath = kb / row.get("path", "")
-        if fpath.exists():
-            fm, body = fm_parse(fpath.read_text(encoding="utf-8"))
-            if fm.get("status") != "deprecated":
-                fm["status"] = "deprecated"
-                fm["deprecated_on"] = today
-                fm["notes"] = "Source page no longer present in the export."
-                if not args.dry_run:
-                    fpath.write_text(fm_dump(fm) + "\n\n" + body, encoding="utf-8")
-                stats["deprecated"] += 1
-        if pid in manifest:
-            manifest[pid]["status"] = "deprecated"
-
-    if not args.dry_run:
-        write_manifest(L["manifest"], manifest)
-    _print_report(stats, skipped, kb if not args.dry_run else None)
-    if not args.dry_run:
-        build_index(kb, manifest)
-        build_fts(kb, manifest)
+    write_pages(
+        kb, L, selected_pages,
+        None if getattr(args, "since", "") else {p["id"] for p in pages},
+        partial=bool(getattr(args, "since", "")),
+        today=dt.date.today().isoformat(), dry_run=args.dry_run, skipped=skipped,
+        filtered=filtered, url_of=lambda p: f"confluence:pageId={p['id']}",
+    )
     return 0
+
+
+def _empty_report():
+    """The report block of a run that had nothing to do, so callers see zeros."""
+    _print_report({"added": 0, "changed": 0, "unchanged": 0, "deprecated": 0,
+                   "skipped": 0, "filtered": 0, "duplicates": 0}, [], None)
 
 
 def _default_review(baseline: str) -> str:
@@ -1454,7 +1713,8 @@ def _default_review(baseline: str) -> str:
 
 def _print_report(stats, skipped, kb):
     print("import summary")
-    for k in ("added", "changed", "unchanged", "deprecated", "skipped", "filtered", "duplicates"):
+    for k in ("added", "changed", "unchanged", "deprecated", "revived", "skipped", "filtered",
+              "duplicates"):
         print(f"  {k:<11}{stats.get(k, 0)}")
     if kb:
         print(f"  kb         {kb}")
@@ -2020,7 +2280,7 @@ class ConfluenceError(RuntimeError):
 
 
 def _auth_headers(token: str, user: str, password: str) -> dict:
-    headers = {"Accept": "application/json", "User-Agent": "dsh-knowledge-base/1.0"}
+    headers = {"Accept": "application/json", "User-Agent": f"dsh-knowledge-base/{VERSION}"}
     if token:
         headers["Authorization"] = "Bearer " + token
     elif user:
@@ -2060,6 +2320,23 @@ def _http(url: str, headers: dict, insecure: bool = False, retries: int = 3) -> 
                 last = exc
                 continue
             raise ConfluenceError(f"cannot reach {url}: {exc.reason}") from None
+        except ssl.SSLCertVerificationError as exc:
+            raise ConfluenceError(
+                f"TLS certificate rejected for {url}: {exc}. "
+                f"Pass --insecure for a self-signed server") from None
+        except (http.client.HTTPException, TimeoutError, ConnectionError, OSError) as exc:
+            # A body cut short, a reset connection or a timeout. An antivirus or a
+            # proxy that truncates a download is the usual cause, and the file that
+            # arrived is not the file the server means to send: retry, then report
+            # it as a failed download instead of letting IncompleteRead escape and
+            # kill the whole import.
+            if attempt < retries - 1:
+                time.sleep(2 ** attempt)
+                last = exc
+                continue
+            raise ConfluenceError(
+                f"download failed after {retries} attempts for {url}: "
+                f"{type(exc).__name__}: {exc}") from None
     raise ConfluenceError(f"giving up on {url}: {last}")
 
 
@@ -2274,7 +2551,468 @@ def build_export_from_api(args, base: str, headers: dict, spaces: list[dict], ou
     return stats
 
 
+# --------------------------------------------------------------------------
+# Jira (REST API 2, Server / Data Center)
+# --------------------------------------------------------------------------
+
+#: Fields the query asks for: what the article header shows plus the body parts.
+JIRA_FIELDS = ",".join([
+    "summary", "status", "issuetype", "priority", "assignee", "reporter", "labels",
+    "created", "updated", "description", "comment", "attachment", "project", "parent",
+    "resolution",
+])
+JIRA_PAGE_SIZE = 50
+#: A query with no criteria at all: every issue Jira is willing to show us.
+#:
+#: A literal date, not a relative period. Jira's period parser takes at most four
+#: digits per component, so the obvious `-36500d` is refused with "Date value
+#: '-36500d' for field 'created' is invalid"; a date has no such limit and matches
+#: every existing issue.
+JIRA_EVERYTHING = 'created >= "1970-01-01"'
+
+
+def _jira_error_help(exc: Exception) -> str:
+    """Point at the likely cause instead of repeating the HTTP status."""
+    text = str(exc)
+    if "401" in text:
+        return ("401 Unauthorized: check the token (Jira Server / Data Center personal "
+                "access token goes in 'Authorization: Bearer') or the user and password")
+    if "403" in text:
+        return "403 Forbidden: this account cannot read the requested projects or issues"
+    if "400" in text:
+        # A 400 from /search is almost always the query itself: Jira answers with
+        # `{"errorMessages": ["..."]}` and that sentence is the whole answer. The
+        # raw JSON, with the URL and the field list, tells the reader nothing.
+        start = text.find("{")
+        if start >= 0:
+            try:
+                payload = json.loads(text[start:])
+            except ValueError:
+                payload = None
+            messages = (payload or {}).get("errorMessages") or []
+            if messages:
+                return "Jira refused the query: " + "; ".join(str(m) for m in messages[:3])
+    return text
+
+
+def jira_identity(base: str, headers: dict, insecure: bool) -> dict:
+    """Who the token belongs to; Jira answers 401 instead of an anonymous identity."""
+    data = _api_json(base, "/rest/api/2/myself", headers, None, insecure)
+    return {
+        "name": str(data.get("name") or data.get("key") or ""),
+        "displayName": str(data.get("displayName") or ""),
+    }
+
+
+def jira_projects(base: str, headers: dict, insecure: bool) -> list[dict]:
+    """Every project the account can see (a plain array on Server, `values` on Cloud)."""
+    data = _api_json(base, "/rest/api/2/project", headers, None, insecure)
+    rows = data if isinstance(data, list) else (data.get("values") or data.get("results") or [])
+    return [{"key": str(row.get("key") or ""), "name": str(row.get("name") or row.get("key") or "")}
+            for row in rows if row.get("key")]
+
+
+def jira_jql(spaces: str, since: str, jql: str) -> str:
+    """Combine the project selection, the incremental window and a user query.
+
+    The user's own `ORDER BY` is dropped: one order keeps the progress bar honest
+    and makes a second run walk the same issues in the same sequence.
+    """
+    criteria = re.split(r"\border\s+by\b", jql or "", maxsplit=1, flags=re.I)[0].strip()
+    keys = [k.strip() for k in (spaces or "").split(",") if k.strip()]
+    parts = []
+    if keys:
+        parts.append("project in (" + ", ".join('"' + k.replace('"', "") + '"' for k in keys) + ")")
+    if since:
+        parts.append(f'updated >= "{since}"')
+    if criteria:
+        parts.append("(" + criteria + ")")
+    query = " and ".join(parts) or JIRA_EVERYTHING
+    return query + " ORDER BY updated ASC"
+
+
+def jira_total(base: str, headers: dict, jql: str, insecure: bool) -> int:
+    """How many issues the query matches: the denominator of the progress bar."""
+    try:
+        data = _api_json(base, "/rest/api/2/search", headers,
+                         {"jql": jql, "startAt": 0, "maxResults": 1, "fields": "summary"}, insecure)
+        return max(int(data.get("total") or 0), 0)
+    except (ConfluenceError, ValueError, TypeError):
+        return 0
+
+
+def jira_issues(base: str, headers: dict, jql: str, insecure: bool):
+    """Yield issues of one query, newest page after newest page."""
+    start = 0
+    seen: set[str] = set()
+    while True:
+        data = _api_json(base, "/rest/api/2/search", headers, {
+            "jql": jql, "startAt": start, "maxResults": JIRA_PAGE_SIZE,
+            "fields": JIRA_FIELDS, "expand": "renderedFields",
+        }, insecure)
+        batch = data.get("issues") or []
+        if not batch:
+            return
+        fresh = []
+        for row in batch:
+            key = str(row.get("key") or row.get("id") or "")
+            if key and key in seen:
+                continue
+            if key:
+                seen.add(key)
+            fresh.append(row)
+        if not fresh:
+            # A server that repeats a page instead of ending the listing.
+            return
+        for row in fresh:
+            yield row
+        start += len(batch)
+        total = int(data.get("total") or 0)
+        if start >= total or start > 200000:
+            return
+
+
+def _jira_localize_attachment_urls(html: str, key: str, names: dict) -> str:
+    """Point attachment images and links at the copy saved inside the base.
+
+    The renderer already turns `/download/attachments/<id>/<name>` into a relative
+    link, so rewriting Jira's own addresses to that shape keeps one code path for
+    both sources.
+    """
+    def repl(match) -> str:
+        aid = match.group(1) or match.group(2)
+        name = names.get(aid or "")
+        return f"/download/attachments/{key}/{name}" if name else match.group(0)
+    return re.sub(r"/attachment/content/(\d+)|/secure/attachment/(\d+)/[^\"'\s>]*", repl, html)
+
+
+def jira_download_attachments(issue: dict, base: str, headers: dict, kb: Path,
+                              insecure: bool) -> dict:
+    """Save an issue's attachments under `attachments/<key>/`; map id -> file name."""
+    key = str(issue.get("key") or "")
+    names: dict[str, str] = {}
+    for att in (issue.get("fields") or {}).get("attachment") or []:
+        aid = str(att.get("id") or "")
+        raw_name = str(att.get("filename") or att.get("title") or "")
+        link = str(att.get("content") or "")
+        if not aid or not raw_name or not link:
+            continue
+        name = safe_component(raw_name)
+        dst = kb / "attachments" / key / name
+        # The API reports the size, so an attachment this base already holds is
+        # not fetched again: a rerun after a cancelled import must not pull
+        # gigabytes of the same files over a slow link.
+        try:
+            wanted = int(att.get("size"))
+        except (TypeError, ValueError):
+            wanted = None
+        if wanted is not None and dst.exists() and dst.stat().st_size == wanted:
+            names[aid] = name
+            continue
+        url = _quote_url(link if link.startswith("http") else base + link)
+        try:
+            blob = _http(url, headers, insecure)
+        except ConfluenceError as exc:
+            print(f"    attachment {name} skipped: {exc}", file=sys.stderr)
+            continue
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if not dst.exists() or dst.stat().st_size != len(blob):
+            dst.write_bytes(blob)
+        names[aid] = name
+    return names
+
+
+def jira_page(issue: dict, base: str, headers: dict, kb: Path, insecure: bool,
+              id_map: dict, attachments: bool = True) -> dict:
+    """One issue as a page record: header, description, comments, attachment list."""
+    fields = issue.get("fields") or {}
+    rendered = issue.get("renderedFields") or {}
+    key = str(issue.get("key") or issue.get("id") or "")
+    project = fields.get("project") or {}
+    space = str(project.get("name") or project.get("key") or "Jira")
+    summary = re.sub(r"\s+", " ", str(fields.get("summary") or "")).strip()
+    title = f"{key}: {summary}" if summary else key
+    rel = page_rel(space, title, key)
+
+    # `--no-attachments` exists for exactly this source: a Jira with thousands of
+    # issues has thousands of files, and a dry run must not write any of them.
+    names = jira_download_attachments(issue, base, headers, kb, insecure) \
+        if fields.get("attachment") and attachments else {}
+
+    def to_md(html: str) -> str:
+        if not html or not html.strip():
+            return ""
+        html = _jira_localize_attachment_urls(html, key, names)
+        renderer = Renderer(id_map, key, set(), rel, origin="jira")
+        return re.sub(r"\n{3,}", "\n\n", renderer.blocks(parse_html(html))).strip()
+
+    def named(obj) -> str:
+        return str((obj or {}).get("name") or (obj or {}).get("displayName") or "").strip()
+
+    head = " · ".join(bit for bit in (f"**{key}**", named(fields.get("issuetype")),
+                                      named(fields.get("status")), named(fields.get("priority")))
+                      if bit)
+    people = " · ".join(bit for bit in (
+        ("Assignee: " + named(fields.get("assignee"))) if named(fields.get("assignee")) else "",
+        ("Reporter: " + named(fields.get("reporter"))) if named(fields.get("reporter")) else "",
+    ) if bit)
+    labels = ", ".join(str(l) for l in (fields.get("labels") or []))
+    updated = str(fields.get("updated") or "")[:10]
+    trailer = " · ".join(bit for bit in (
+        ("Labels: " + labels) if labels else "",
+        ("Updated: " + updated) if updated else "",
+    ) if bit)
+
+    block = [f"> {head}"]
+    if people:
+        block.append(f"> {people}")
+    if trailer:
+        block.append(f"> {trailer}")
+    block.append(f"> [Open in Jira]({base}/browse/{key})")
+
+    parts = ["\n".join(block)]
+    description = to_md(rendered.get("description") or "")
+    if description:
+        parts.append("## Description\n\n" + description)
+
+    comments = []
+    raw_comments = ((fields.get("comment") or {}).get("comments") or [])
+    shown = ((rendered.get("comment") or {}).get("comments") or [])
+    # Jira does not promise that both lists keep the same order: pair by id when
+    # there is one, so a comment's text cannot land under another author's name.
+    by_id = {str(item.get("id")): item for item in shown if item.get("id") is not None}
+    for index, comment in enumerate(raw_comments):
+        shown_item = by_id.get(str(comment.get("id")))
+        if shown_item is None and index < len(shown):
+            shown_item = shown[index]
+        html = (shown_item or {}).get("body") or ""
+        body = to_md(str(html or ""))
+        if not body:
+            continue
+        author = named(comment.get("author")) or "unknown"
+        when = str(comment.get("created") or "")[:16].replace("T", " ")
+        comments.append(f"### {when} · {author}\n\n{body}".strip())
+    if comments:
+        parts.append("## Comments\n\n" + "\n\n".join(comments))
+
+    if names:
+        rows = [f"- [{name}](../attachments/{key}/{name})" for name in sorted(set(names.values()))]
+        parts.append("## Attachments\n\n" + "\n".join(rows))
+
+    return {
+        "id": key,
+        "space": space,
+        "title": title,
+        "label": key,
+        "rel": rel,
+        "url": f"{base}/browse/{key}",
+        "source_updated": updated,
+        "body": "\n\n".join(parts),
+    }
+
+
+def cmd_fetch_jira(args) -> int:
+    """Import issues of one JQL query, writing straight into the base."""
+    base = (args.url or "").rstrip("/")
+    if not base:
+        print("error: --url is required (e.g. https://jira.example.local)", file=sys.stderr)
+        return 2
+    token = args.token or os.environ.get("JIRA_TOKEN", "") or os.environ.get("CONFLUENCE_TOKEN", "")
+    password = args.password or os.environ.get("JIRA_PASSWORD", "") \
+        or os.environ.get("CONFLUENCE_PASSWORD", "")
+    if not token and not args.user:
+        print("error: pass --token (Personal Access Token) or --user/--password,\n"
+              "       or set JIRA_TOKEN / JIRA_PASSWORD", file=sys.stderr)
+        return 2
+    headers = _auth_headers(token, args.user, password)
+    # Cancel from the very first request: the identity and project lookups can be
+    # slow on a loaded server, and until the handler is installed a SIGTERM kills
+    # the process instead of letting it stop cleanly.
+    if args.save_zip:
+        print("note: --save-zip is a Confluence option; a Jira run writes no export "
+              "archive", file=sys.stderr)
+    install_cancel_handler(getattr(args, "cancel_file", "") or None)
+    phase("listing")
+    if cancelled():
+        clear_cancel_file()
+        print("cancelled before contacting the server", file=sys.stderr)
+        _empty_report()
+        return 3
+
+    try:
+        identity = jira_identity(base, headers, args.insecure)
+        projects = jira_projects(base, headers, args.insecure)
+    except ConfluenceError as exc:
+        print(f"error: {_jira_error_help(exc)}", file=sys.stderr)
+        return 2
+    if cancelled():
+        clear_cancel_file()
+        print("cancelled before the query was built", file=sys.stderr)
+        _empty_report()
+        return 3
+
+    if args.spaces:
+        wanted = {s.strip().lower() for s in args.spaces.split(",") if s.strip()}
+        projects = [p for p in projects
+                    if p["key"].lower() in wanted or p["name"].lower() in wanted]
+        if not projects:
+            print("error: none of the requested projects are visible to this account",
+                  file=sys.stderr)
+            return 2
+
+    if args.list_spaces:
+        for row in projects:
+            print(f"{row['key']}\t{row['name']}")
+        return 0
+
+    keys = [p["key"] for p in projects] if args.spaces else []
+    jql = jira_jql(",".join(keys) if keys else "", args.since, args.jql)
+    print(f"jira: {base} as {identity.get('displayName') or identity.get('name') or 'unknown'}",
+          file=sys.stderr)
+    print(f"jql:  {jql}", file=sys.stderr)
+
+    kb = Path(args.kb).expanduser()
+    L = kb_layout(kb)
+    total = jira_total(base, headers, jql, args.insecure)
+    if total > 5000 and not args.spaces and not args.jql:
+        print(f"note: this query matches {total} issues; naming projects or a JQL imports "
+              f"less and faster", file=sys.stderr)
+    if cancelled():
+        clear_cancel_file()
+        print("cancelled before the listing started", file=sys.stderr)
+        _empty_report()
+        return 3
+
+    # The listing is one pass over the query; the articles are written from a spool
+    # on disk so a 30 000-issue source does not have to fit in memory, and so an
+    # interrupted run leaves articles instead of nothing. The spool holds the raw
+    # issue JSON only until the run finishes.
+    progress = Progress(bool(getattr(args, "progress", False)))
+    progress.start(total, keys[0] if keys else "")
+    spool = L["raw"] / (f"jira-{dt.datetime.now().strftime('%Y%m%d-%H%M%S')}"
+                        f"-{os.getpid()}.jsonl")
+    spool.parent.mkdir(parents=True, exist_ok=True)
+    # A run killed with the second Stop cannot clean up after itself; its listing is
+    # useless to this one and can be hundreds of megabytes. Only old files: a second
+    # import of the same source may be running right now.
+    for stale in spool.parent.glob("jira-*.jsonl"):
+        try:
+            if time.time() - stale.stat().st_mtime > 6 * 3600:
+                stale.unlink()
+        except OSError:
+            pass
+    id_map: dict[str, str] = {}
+    count = 0
+    try:
+        with spool.open("w", encoding="utf-8") as fh:
+            for issue in jira_issues(base, headers, jql, args.insecure):
+                key = str(issue.get("key") or "")
+                fields = issue.get("fields") or {}
+                project = fields.get("project") or {}
+                space = str(project.get("name") or project.get("key") or "Jira")
+                summary = re.sub(r"\s+", " ", str(fields.get("summary") or "")).strip()
+                title = f"{key}: {summary}" if summary else key
+                id_map[key] = page_rel(space, title, key)
+                fh.write(json.dumps(issue, ensure_ascii=False) + "\n")
+                count += 1
+                progress.tick(str(project.get("key") or ""))
+                if cancelled():
+                    break
+    except ConfluenceError as exc:
+        _drop_spool(spool)
+        print(f"error: {_jira_error_help(exc)}", file=sys.stderr)
+        return 2
+    except OSError as exc:
+        _drop_spool(spool)
+        print(f"error: cannot write the issue spool {spool}: {exc}", file=sys.stderr)
+        return 2
+    progress.finish()
+
+    if cancelled():
+        _drop_spool(spool)
+        clear_cancel_file()
+        print(f"cancelled after listing {count} issues: nothing was written", file=sys.stderr)
+        _empty_report()
+        return 3
+
+    if not count:
+        _drop_spool(spool)
+        if args.since:
+            print(f"nothing changed since {args.since}", file=sys.stderr)
+            _empty_report()
+            return 0
+        # An empty result would tombstone a whole base; refuse instead.
+        print("error: the JQL query matched no issues", file=sys.stderr)
+        return 3
+
+    print(f"listed {count} issues; writing articles", file=sys.stderr)
+    progress.start(count, keys[0] if keys else "")
+
+    def spooled_pages():
+        with spool.open("r", encoding="utf-8") as fh:
+            for line in fh:
+                if cancelled():
+                    raise PartialStream()
+                if not line.strip():
+                    continue
+                issue = json.loads(line)
+                page = jira_page(issue, base, headers, kb, args.insecure, id_map,
+                                 attachments=not (args.no_attachments or args.dry_run))
+                project_key = str(((issue.get("fields") or {}).get("project") or {}).get("key") or "")
+                progress.tick(project_key)
+                yield page
+
+    try:
+        stats = write_pages(
+            kb, L, spooled_pages(), partial=bool(args.since),
+            today=dt.date.today().isoformat(), dry_run=args.dry_run,
+            url_of=lambda p: p["url"] or f"jira:issue={p['id']}",
+            gone_note="Source issue no longer matches the query.",
+        )
+    except Exception as exc:  # noqa: BLE001 - the run must report, not vanish
+        # One unreadable issue must not throw away a corpus: the writer has
+        # already flushed the manifest and printed its report, so say what
+        # happened and let the run end as a failure with the work kept.
+        progress.finish()
+        traceback.print_exc()
+        print(f"error: the import stopped: {type(exc).__name__}: {exc}", file=sys.stderr)
+        print(f"       {count} issues were listed; articles already written are kept",
+              file=sys.stderr)
+        return 3
+    finally:
+        _drop_spool(spool)
+    progress.finish()
+    if cancelled():
+        clear_cancel_file()
+        print(f"cancelled: kept what was written ({stats.get('added', 0)} added, "
+              f"{stats.get('changed', 0)} changed)", file=sys.stderr)
+        return 3
+    return 0
+
+
+def _drop_spool(spool: Path) -> None:
+    """Remove the listing spool: it is an intermediate file, not a cache.
+
+    The directory goes too when it is empty, so a Jira base does not keep a
+    `raw/` folder that only ever held this run's listing.
+    """
+    try:
+        spool.unlink()
+    except OSError:
+        pass
+    try:
+        spool.parent.rmdir()
+    except OSError:
+        pass
+
+
 def cmd_fetch(args) -> int:
+    if getattr(args, "kind", "confluence") == "jira":
+        return cmd_fetch_jira(args)
+    return cmd_fetch_confluence(args)
+
+
+def cmd_fetch_confluence(args) -> int:
     base = (args.url or "").rstrip("/")
     if not base:
         print("error: --url is required (e.g. https://confluence.example.local)", file=sys.stderr)
@@ -2334,8 +3072,14 @@ def cmd_fetch(args) -> int:
         print(f"fetched: {stats['pages']} pages, {stats['attachments']} attachments "
               f"({stats['bytes'] / 1e6:.1f} MB), {stats['empty']} empty pages skipped",
               file=sys.stderr)
+        if not stats["pages"] and args.since:
+            # An incremental window with nothing in it is a success, not an
+            # archive without pages: no write, no tombstone, zeros in the report.
+            print(f"nothing changed since {args.since}", file=sys.stderr)
+            _empty_report()
+            return 0
         ns = argparse.Namespace(zip=str(out_zip), base_url=base, kb=args.kb, dry_run=args.dry_run,
-                                progress=False, spaces="")
+                                progress=False, spaces="", since=args.since)
         return cmd_import(ns)
     except ConfluenceError as exc:
         print(f"error: {exc}", file=sys.stderr)
@@ -2476,15 +3220,22 @@ def main(argv=None) -> int:
     p.add_argument("--json", action="store_true", help="machine-readable result on stdout")
     p.set_defaults(func=cmd_inspect)
 
-    p = sub.add_parser("fetch", help="import pages from a Confluence REST API (Server/Data Center)")
+    p = sub.add_parser("fetch", help="import from a REST API (Confluence Server/Data Center or Jira)")
+    p.add_argument("--kind", default="confluence", choices=["confluence", "jira"],
+                   help="which REST API to talk to (default: confluence)")
     p.add_argument("--url", required=True, help="base URL, e.g. https://confluence.example.local")
+    p.add_argument("--jql", default="", help="Jira: extra JQL criteria; the ORDER BY is replaced")
     p.add_argument("--token", default="", help="Personal Access Token (or CONFLUENCE_TOKEN)")
     p.add_argument("--user", default="", help="basic auth user (older servers without PAT)")
     p.add_argument("--password", default="", help="basic auth password (or CONFLUENCE_PASSWORD)")
-    p.add_argument("--spaces", default="", help="comma-separated space keys; default: all visible")
+    p.add_argument("--spaces", default="",
+                   help="Confluence: comma-separated space keys (default: all visible); "
+                        "Jira: comma-separated project keys")
     p.add_argument("--space-type", default="global", choices=["global", "personal", "all"])
-    p.add_argument("--since", default="", help="only pages modified after this date (YYYY-MM-DD)")
+    p.add_argument("--since", default="", help="only pages or issues changed after this date (YYYY-MM-DD)")
     p.add_argument("--no-attachments", action="store_true", help="skip attachment downloads")
+    p.add_argument("--cancel-file", default="",
+                   help="stop when this file appears (the Host's cross-platform stop)")
     p.add_argument("--save-zip", default="", help="keep the generated export archive here")
     p.add_argument("--list-spaces", action="store_true", help="show visible spaces and exit")
     p.add_argument("--progress", action="store_true",

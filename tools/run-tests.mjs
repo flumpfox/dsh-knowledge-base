@@ -2,14 +2,15 @@
 /**
  * Run the repository test suites from any platform.
  *
- *   node tools/run-tests.mjs            both suites
+ *   node tools/run-tests.mjs            all suites
  *   node tools/run-tests.mjs --engine   engine cases only
  *   node tools/run-tests.mjs --plugin   plugin tests only
+ *   node tools/run-tests.mjs --tools    repository tooling tests only
  *
  * The engine is plain Python, the plugin tests spawn it, so Python is resolved once
  * and handed to the child through KB_PYTHON.
  */
-import { readdirSync } from 'node:fs'
+import { existsSync, readdirSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -51,6 +52,14 @@ if (!only || only === '--plugin') {
     .sort()
     .map(name => join(tests, name))
   failed += run('plugin', process.execPath, ['--test', ...files], { KB_PYTHON: python })
+}
+
+if (!only || only === '--tools') {
+  const tests = join(ROOT, 'tools', 'tests')
+  const files = existsSync(tests)
+    ? readdirSync(tests).filter(name => name.endsWith('.test.mjs')).sort().map(name => join(tests, name))
+    : []
+  if (files.length) failed += run('tools', process.execPath, ['--test', ...files])
 }
 
 process.exit(failed === 0 ? 0 : 1)

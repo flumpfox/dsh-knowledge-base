@@ -1,6 +1,6 @@
 ---
 name: knowledge-base
-description: "Search and cite the knowledge bases (markdown corpora under ~/.dsh/kb/<id>) before answering questions about internal infrastructure, PostgreSQL/Patroni, networking, hosts, or runbooks. Confluence is the current source — HTML exports or the REST API; Jira, Obsidian and others are planned. Also covers importing, exporting and auditing the bases."
+description: "Search and cite the knowledge bases (markdown corpora under ~/.dsh/kb/<id>) before answering questions about internal infrastructure, PostgreSQL/Patroni, networking, hosts, or runbooks. Sources are Confluence (HTML exports or the REST API) and Jira (REST API 2 with JQL); Obsidian and others are planned. Also covers importing, exporting and auditing the bases."
 whenToUse: "The question may be answered by an internal wiki article (infrastructure, databases, deployment procedures, hostnames, ports, limits, runbooks), or the user asks to import, refresh, or review the knowledge base."
 ---
 
@@ -8,8 +8,9 @@ whenToUse: "The question may be answered by an internal wiki article (infrastruc
 
 Russian translation of this document: [SKILL.ru.md](SKILL.ru.md).
 
-A local markdown corpus built from external sources — Confluence HTML exports or its REST API today. One article per page,
-with provenance and freshness metadata in the frontmatter.
+A local markdown corpus built from external sources — Confluence HTML exports or its REST API, and
+Jira issues over REST API 2 and a JQL query. One article per page or issue, with provenance and
+freshness metadata in the frontmatter.
 
 - Root: one directory per source, `~/.dsh/kb/<id>` (Windows: `C:\Users\<user>\.dsh\kb\<id>`). `--kb` picks one; without it the engine uses `KB_HOME`, else the registry default, else explains that no base is configured.
 - `INDEX.md` — generated table of contents by space.
@@ -44,9 +45,9 @@ needed to see staleness. Use the CLI below when the plugin is absent, or for mai
    with the **absolute** `file=` path the tool prints (e.g. `[07. Статистика](C:/Users/me/.dsh/kb/confluence-fuzzy/projects/07-...md)`).
    A relative path is resolved against the session workspace, and the base lives outside it, so the
    app would answer "file not found"; the absolute path opens the article in the side panel.
-   The tool also prints `source=` — the original Confluence page. Include that link too, so the
-   reader can open the wiki page in a browser (DSH opens chat links where Settings → General →
-   "Open chat links in" says: the in-app sidebar or the default browser).
+   The tool also prints `source=` — the original page, or the Jira issue (`/browse/<KEY>`). Include
+   that link too, so the reader can open the source in a browser (DSH opens chat links where
+   Settings → General → "Open chat links in" says: the in-app sidebar or the default browser).
 
 ## Freshness rules (non-negotiable)
 
@@ -107,6 +108,29 @@ bases (see "Which base an answer comes from"), so they never diff against one an
 `--since 2026-11-01` (only pages changed after a date), `--list-spaces`, `--no-attachments`,
 `--save-zip <file>` to keep what was pulled.
 
+### Jira
+
+Jira issues come from the same `fetch` with `--kind jira`: `--url` is the Jira address, `--spaces`
+takes project keys and `--jql` the conditions. The import supplies its own `ORDER BY updated ASC`,
+so a typed `ORDER BY` is not needed. Credentials come from `JIRA_TOKEN` / `JIRA_PASSWORD` (or the
+`CONFLUENCE_*` names, whichever is convenient):
+
+```
+pwsh -File <skill>/scripts/kb.ps1 fetch --kind jira --url https://jira.example \
+    --token $env:JIRA_TOKEN --spaces OPS --jql 'status != Closed'
+
+pwsh -File <skill>/scripts/kb.ps1 fetch --kind jira --url https://jira.example \
+    --token $env:JIRA_TOKEN --list-spaces
+```
+
+An issue becomes an article: the key is the id, the project is the space, `source_url` is
+`<url>/browse/<KEY>`. Description and comments arrive as markdown, attachments are downloaded into
+the base, and links to other issues resolve to local links when those issues are in the same run's
+result.
+An incremental pass is the same query plus `updated >= <last success date>`; it never tombstones,
+and an empty result of such a pass is a success. An empty result of a **full** query is an error:
+otherwise one wrong JQL would empty the base.
+
 Before importing, an archive can be checked without touching the base:
 
 ```
@@ -120,7 +144,8 @@ spaces are still counted as present, so narrowing never tombstones them.
 
 Both `import` and `fetch` accept `--progress`, which prints
 `PROGRESS <done>/<total> <space>` lines on stderr, one per page (the space may be absent
-while it is still unknown). The DSH settings page parses exactly that format; keep it stable.
+while it is still unknown), and `PHASE listing|writing|indexing` marks the stage of a long run. The
+DSH settings page parses exactly those formats; keep them stable.
 
 - Unchanged pages are left byte-identical, so hand-added notes survive.
 - Changed pages are regenerated from the export; frontmatter fields `status`, `tags`, `notes`,
@@ -155,8 +180,8 @@ Reviewing an article after a check:
 
 ## Limits
 
-- Attachments (diagrams, PDFs, ini files) live in `attachments/<pageId>/` as files, not as indexed
-  text; open them by path when an article references them.
+- Attachments (diagrams, PDFs, ini files) live in `attachments/<pageId>/` — `attachments/<KEY>/` for
+  a Jira issue — as files, not as indexed text; open them by path when an article references them.
 - Macros with no exported preview (Jira, drawio source, include) appear as placeholders such as
   `*[Jira macro not exported]*`. Say the data is absent rather than inventing it.
 - The search index is derived; `kb.py index` rebuilds it if `kb.sqlite` is missing or stale.

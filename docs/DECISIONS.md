@@ -31,9 +31,10 @@ refused with `error.crossOrigin`. A stricter rule broke every write from the app
 
 ### Progress has a documented contract
 
-The engine prints `PROGRESS <done>/<total> <space>` on stderr for imports and `PACK <done>/<total>`
-in bytes for packing; the Host parses exactly these lines. Changing the format breaks the page and
-the tests together.
+The engine prints `PROGRESS <done>/<total> <space>` on stderr for imports, `PHASE
+listing|writing|indexing` for the stage and `PACK <done>/<total>` in bytes for packing; the Host parses
+exactly these lines and the page prints the stage next to the bar. Changing a format breaks the page
+and the tests together.
 
 ### A base URL freezes after import
 
@@ -80,3 +81,58 @@ path.
 Archives are written as `knowledge-base.json` / `dsh-knowledge-base-base`, but
 `confluence-kb.json` / `dsh-confluence-kb-base` still opens, so a base exported before the rename
 can be restored. Dropping the old marker later is a deliberate breaking change.
+
+### One page writer for every source
+
+The importer was Confluence-shaped: it parsed HTML and wrote articles as it went. Jira does not fit
+that: its data comes from REST. Parsing and writing are therefore split: a source reader fills a
+page record (`id`, `space`, `title`, `url`, `source_updated`, markdown `body`), and `write_pages`
+diffs by hash, keeps hand-maintained frontmatter, writes the file, the manifest, `INDEX.md` and the
+FTS index, and tombstones what disappeared. A new source is a new reader; the storage rule, review
+dates and search stay untouched. Folding the writer back into the importer would break the third
+source.
+
+### A partial pass never tombstones
+
+An incremental run sees only what changed while the diff runs against the whole base. The first
+version compared the base with that partial slice and marked everything else `deprecated` — search
+went empty after the first scheduled run. `write_pages` now takes `all_ids=None`, skips the tombstone
+pass and says so in the log. A full pass, and an import whose query no longer matches an article,
+still mark it `deprecated`; otherwise a deletion would never be noticed.
+
+### The source kind is frozen with the base
+
+A Confluence page id and a Jira issue key share the index, the file-name pattern and the tombstone
+rule; mixing them in one base yields ambiguous links. The kind is frozen as soon as the base holds
+articles (and permanently for an imported base), the Host refuses a change with `error.kindLocked`,
+and clearing the base lifts the freeze exactly as it lifts the URL freeze.
+
+### An empty Jira result is an error; an empty incremental window is not
+
+A full JQL that matches nothing would tombstone every article of the source, so the run refuses with
+exit 3 and writes nothing. An incremental `--since` window that matches nothing writes no article,
+tombstones nothing and exits 0 with zeros in the report. Two empty results that look alike must not
+behave alike.
+
+### A stop is a marker file, not only a signal
+
+Windows has no signal a handler can catch: `kill` there is TerminateProcess, which loses the manifest
+and the index. The Host writes `<base>/.cancel`, the engine checks it at page boundaries (and on
+POSIX a SIGTERM says the same thing), writes the manifest, `INDEX.md` and the FTS index for what is
+done, removes the marker and exits 3; a second press kills the process outright. Only the Jira path
+reads the marker today: a Confluence run is still ended by the signal.
+
+### A page found in the source is not deprecated
+
+The tombstone pass marks what the source no longer returns. If a page *is* returned, a stale
+`deprecated` from an earlier run is lifted: the status goes back to `current`, the importer's note and
+`deprecated_on` are removed, an author's `notes` stays, and the run reports it as `revived`. That is
+also the repair path for bases hit by the 1.0.0 incremental bug.
+
+### `partial=True` skips the tombstone pass, `all_ids=None` does not
+
+The writer marks as gone what it did not see in the source, and it distinguishes two different kinds
+of "not everything": `partial=True` means the run looked at only part of the source (an incremental
+`--since` pass), and the tombstone pass is skipped; `all_ids=None` without `partial` only means the
+writer collects the ids itself instead of taking them from the reader, and the pass runs as usual.
+Confusing the two either tombstones half a base after an incremental run or never notices a deletion.

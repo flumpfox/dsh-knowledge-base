@@ -78,3 +78,18 @@ jobs:
       - uses: gitleaks/gitleaks-action@v2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  tooling:
+    name: tooling
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      # The installed skill copy does not exist on a runner, so the check reports
+      # "not installed" and passes; the tests around it run on a temporary mirror.
+      - name: Run the tooling tests
+        run: node --test tools/tests/check-skill.test.mjs
+      - name: Scan the tree for secrets
+        run: node tools/check-secrets.mjs

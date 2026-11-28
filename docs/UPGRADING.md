@@ -24,6 +24,26 @@ every article.
 If you kept an exported base archive from before 1.0.0, it still opens: the old
 `confluence-kb.json` / `dsh-confluence-kb-base` marker is accepted by `unpack`.
 
+## From 1.0.0 to 1.1.0
+
+The base format, the registry, the credential keys and the archive markers are unchanged, so there
+is nothing to migrate: after the bundle is replaced and the skill is synced, the existing Confluence
+sources behave as they did. Jira is a new kind of source, not a change to the old ones.
+
+1. Replace the engine first: `npm run check-skill -- --sync` (or unpack the new `skill.zip` into
+   `%USERPROFILE%\.dsh\skills\knowledge-base\`). The plugin runs the engine from there, and a
+   1.1.0 Host passes `--kind jira` and `--cancel-file`; a 1.0.0 engine does not know those flags, so
+   a Jira source fails with "unrecognized arguments" until the copy is replaced. A Confluence import
+   keeps working: its arguments did not change.
+2. Install the 1.1.0 bundle and restart the app: the Host reads its own code at startup.
+3. Open Settings → Knowledge base: the sources now show a kind, already fixed to Confluence because
+   the base holds articles.
+4. If a scheduled incremental pass has already marked articles `deprecated` (a 1.0.0 bug, fixed in
+   1.1.0), run "Full import" for that source: the pages that are still in the source return to
+   `current`, and the report shows a "Restored from tombstones" line.
+
+Bases and credentials stay where they are: no source has to be recreated and no archive re-imported.
+
 ## From an earlier 1.x release
 
 Pull the repository, run `npm test` and `npm run pack`, install the new bundle and restart the app

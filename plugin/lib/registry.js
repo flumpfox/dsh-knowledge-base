@@ -18,11 +18,14 @@ export function blankSource(id, name = '') {
   return {
     id,
     name: name || id,
+    // One base holds one system's articles: `type` says whose, `source` says how
+    // they arrive (a server pull or a file on disk).
     type: 'confluence',
     source: 'api',
     auth: 'bearer',
     baseUrl: '',
     filePath: '',
+    jql: '',
     spaces: [],
     spacesAll: false,
     root: '',
@@ -39,10 +42,10 @@ export function blankSource(id, name = '') {
   }
 }
 
-const TEXT_FIELDS = ['name', 'type', 'source', 'auth', 'baseUrl', 'filePath', 'root', 'lastSuccess',
-  'lastFull', 'lastError', 'taskId', 'locale']
+const TEXT_FIELDS = ['name', 'type', 'source', 'auth', 'baseUrl', 'filePath', 'jql', 'root',
+  'lastSuccess', 'lastFull', 'lastError', 'taskId', 'locale']
 const ONE_OF = {
-  type: ['confluence'],
+  type: ['confluence', 'jira'],
   source: ['api', 'file'],
   auth: ['bearer', 'basic'],
 }
@@ -84,6 +87,8 @@ export function normalizeSource(input, fallbackId = 'source') {
   for (const [field, allowed] of Object.entries(ONE_OF)) {
     if (!allowed.includes(source[field])) source[field] = allowed[0]
   }
+  // Jira has no export archive to import: its articles always come from the API.
+  if (source.type === 'jira') source.source = 'api'
   source.name = source.name.trim() || id
   source.spaces = Array.isArray(input?.spaces) ? input.spaces.map(String).slice(0, 2000) : []
   source.spacesAll = Boolean(input?.spacesAll)
@@ -111,6 +116,19 @@ export function urlLockedFor(source) {
   // A file source has no base URL to freeze; the flag matters once it is a
   // server source whose articles were fetched from that server.
   return source?.source === 'api' && Boolean(source?.lastSuccess)
+}
+
+/**
+ * Whether a source's kind is frozen.
+ *
+ * One base holds one system's articles: a Confluence page id and a Jira issue
+ * key share the index, the file-name pattern and the tombstone rule, so mixing
+ * them in one base would make every lookup ambiguous. The kind is frozen while
+ * the base holds anything imported and unfreezes when the base is cleared, just
+ * like the base URL.
+ */
+export function kindLockedFor(source) {
+  return Boolean(source?.imported) || Boolean(source?.lastSuccess)
 }
 
 function clampDays(value, fallback) {

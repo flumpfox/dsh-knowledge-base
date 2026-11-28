@@ -182,7 +182,7 @@ export async function apply(ctx) {
   ctx.tools.register(defineTool({
     name: 'kb_search',
     description:
-      'Search the local Confluence knowledge bases (the wikis this deployment imported) and return article id, '
+      'Search the local knowledge bases (the wikis and issue trackers this deployment imported) and return article id, '
       + 'title, which source it came from, last-modified date, status and a snippet. Several sources may be in '
       + "play: the ones bound to the caller's workspace, otherwise the default one. Use it before answering any "
       + 'question about the documented systems instead of recalling from memory. Every hit carries its own date: '
@@ -278,7 +278,7 @@ export async function apply(ctx) {
             snippet: String(row.snip || '').replace(/\s+/g, ' ').trim(),
             path: String(row.path || ''),
             root: base.root,
-            sourceUrl: pageUrl(base.baseUrl, row.id),
+            sourceUrl: pageUrl(base.baseUrl, row.id, base.type),
           }))
         } finally {
           db.close()
@@ -303,13 +303,13 @@ export async function apply(ctx) {
   ctx.tools.register(defineTool({
     name: 'kb_read',
     description:
-      'Read one knowledge base article in full (frontmatter + body), by Confluence page id or title fragment, '
+      'Read one knowledge base article in full (frontmatter + body), by page id, issue key or title fragment, '
       + 'from whichever configured source holds it. Prefer this over trusting a snippet for procedural answers. '
       + 'The `file=` line is an absolute path: cite it verbatim as a markdown link so the app can open the article. '
-      + 'The `source=` line is the original Confluence page; include it as a link for the reader. '
+      + 'The `source=` line is the original page or issue; include it as a link for the reader. '
       + KB_ROOT_HINT,
     parameters: {
-      id: { type: 'string', required: true, description: 'Page id (e.g. 27829466) or a distinctive title fragment.' },
+      id: { type: 'string', required: true, description: 'Page id or issue key (e.g. 27829466, OPS-123) or a distinctive title fragment.' },
       source: { type: 'string', description: 'Restrict to one source id (kb_status lists them).' },
       maxBytes: { type: 'integer', description: 'Truncate the body beyond this many bytes (default 40000).' },
     },
@@ -524,7 +524,7 @@ export async function apply(ctx) {
             + `  root: ${base.root}${base.indexLag ? '\n  index lags behind the corpus: run kb.py index' : ''}`
           : `${base.name} [${base.id}]${base.isDefault ? ' · default' : ''} · no index yet\n  root: ${base.root}`))
           .join('\n\n')
-          : 'No Confluence sources are configured. Add one in Settings → Knowledge base, or import a portable base archive.',
+          : 'No knowledge base sources are configured. Add one in Settings → Knowledge base, or import a portable base archive.',
       }],
     },
     async execute(_args, exec) {

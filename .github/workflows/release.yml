@@ -33,7 +33,7 @@ jobs:
             exit 1
           fi
 
-      - name: Run both suites
+      - name: Run every suite
         run: npm test
 
       - name: Build the bundle
