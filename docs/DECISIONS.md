@@ -117,9 +117,10 @@ behave alike.
 ### A stop is a marker file, not only a signal
 
 Windows has no signal a handler can catch: `kill` there is TerminateProcess, which loses the manifest
-and the index. The Host writes `<base>/.cancel`, the engine checks it at page boundaries (and on
-POSIX a SIGTERM says the same thing), writes the manifest, `INDEX.md` and the FTS index for what is
-done, removes the marker and exits 3; a second press kills the process outright. Only the Jira path
+and the index. The Host writes `<base>/.cancel`, the engine checks it at page boundaries, writes the
+manifest, `INDEX.md` and the FTS index for what is done, removes the marker and exits 3; a second
+press kills the process outright. The first press deliberately sends no signal: on POSIX one can land
+before the engine installs its handler, and then the run ends with code null — a crash, not a cancel. Only the Jira path
 reads the marker today: a Confluence run is still ended by the signal.
 
 ### A page found in the source is not deprecated

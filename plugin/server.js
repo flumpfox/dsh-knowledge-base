@@ -817,11 +817,13 @@ function cancelImport(sourceId) {
   const graceful = firstPress && marker && job.type === 'jira'
   job.cancelling = true
   if (graceful) {
-    // Stop at the next page boundary and keep what is already written. On POSIX a
-    // signal says the same thing; on Windows `kill` would be TerminateProcess and
-    // would lose the manifest, so there the marker is the only way to ask.
+    // Stop at the next page boundary and keep what is already written, on every
+    // platform: the engine watches this marker. A signal is deliberately not sent
+    // here. On Windows `kill` is TerminateProcess and would lose the manifest; on
+    // POSIX it would race the engine's own handler, and a SIGTERM that lands
+    // before the handler is installed kills the process with code null — the run
+    // then looks like a crash with -1 instead of a clean cancel with 3.
     try { writeFileSync(marker, new Date().toISOString(), 'utf8') } catch { /* best effort */ }
-    if (process.platform !== 'win32') child.kill('SIGTERM')
   } else {
     // A second press means "now": no page boundary, no manifest.
     child.kill('SIGTERM')

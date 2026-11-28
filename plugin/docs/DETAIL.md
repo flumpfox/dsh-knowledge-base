@@ -157,9 +157,10 @@ run counts the download, and while its writer works the bar stands still and onl
 changes.
 
 Jira lists issues into an intermediate file and writes articles as it goes, so articles appear in
-the base during the run instead of after the last network call. "Stop" writes `<base>/.cancel` and,
-on POSIX, also sends SIGTERM — Windows has no signal a handler can catch, because `kill` there is
-TerminateProcess. A Jira engine checks the marker at issue boundaries, finishes the current page,
+the base during the run instead of after the last network call. "Stop" writes `<base>/.cancel` — a
+file, not a signal: Windows has no signal a handler can catch, because `kill` there is
+TerminateProcess, and on POSIX a signal can land before the handler is installed and leave the run
+looking like a crash. A Jira engine checks the marker at issue boundaries, finishes the current page,
 writes the manifest, `INDEX.md` and the index for what is done, removes the marker and exits 3 — the
 next run continues from there, and an attachment the base already holds at the same size is not
 downloaded again. A second press kills the process at once: on Windows that means no manifest at all,
@@ -243,7 +244,9 @@ default source and keeps its base directory, so articles, manifest and index sta
   articles) and always on the way out, including a crash; when there is no manifest at all (the
   process was killed), the rows are recovered from the articles' frontmatter, so the next import
   sees them as `unchanged` instead of new.
-- Stopping is one SIGTERM to the engine; the plugin does not wait to confirm the process died.
+- Stopping a Jira run is a marker file the engine checks between issues; stopping a Confluence run
+  is one signal to the engine, and the plugin does not wait to confirm the process died. A second
+  press always means the signal.
 - Imports run one at a time per Host; a second request is refused while one is running.
 - The space list is a flat, scrollable list: no virtualisation, and the page keeps it in memory.
 - A page id lives in one file. An import removes a stale twin carrying the same id (reported as

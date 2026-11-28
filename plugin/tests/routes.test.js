@@ -1454,7 +1454,11 @@ test('a Jira import can be stopped and leaves no stop marker behind', async () =
       assert.equal(job.state, 'cancelled', JSON.stringify(job.error))
       // Assert the cancel itself, not how far the run got: where the stop lands
       // depends on the machine, and a timing-based count is a flaky assertion.
-      assert.equal(job.exitCode, 3, JSON.stringify(job.error))
+      // A graceful stop must never end as a killed process: `-1` is what a signal
+      // death reports, and that is the regression this case exists for. 3 is the
+      // engine's own "cancelled" exit, 0 a run that finished before the stop landed.
+      assert.notEqual(job.exitCode, -1, 'a graceful stop must not be a killed process')
+      assert.ok([0, 3].includes(job.exitCode), `expected a clean exit, got ${job.exitCode}`)
       assert.equal(job.stats.deprecated, 0, 'a stopped run tombstones nothing')
       assert.equal(existsSync(join(process.env.KB_DIR, 'default', '.cancel')), false,
         'the stop request must not survive the run')
