@@ -19,7 +19,9 @@ credentials again.
 
 The source has already imported from it, and the articles carry that URL. Editing it would make the
 local base claim a server that never hosted the content. Delete the base files to unlock the field,
-or create a new source for another server. A source restored from an archive stays frozen.
+or create a new source for another server. A source restored from an archive stays frozen. An
+Obsidian folder or repository follows the same rule (`error.locationLocked`), because a note
+records its `file://` or repository address.
 
 ## Where is my knowledge base?
 
@@ -48,6 +50,16 @@ Yes, since 1.1.0. A Jira source reads one JQL query (or a set of projects) and t
 an article: the issue key is the id, the project is the space, the description and comments are
 markdown, attachments are files next to the article. With neither projects nor a JQL the import
 refuses to start: the query would span the whole Jira.
+
+## Can I import an Obsidian vault?
+
+Yes, since 1.2.0. Point the source at the folder Obsidian opens as a vault, or at its git repository
+(with an optional branch, subfolder, and a token or a login and password for a private one). Each
+`*.md` note becomes an article:
+the vault-relative path is the id, a top-level folder is the space, a frontmatter `title`/`updated`/
+`tags` is honoured, `[[wikilinks]]` and relative markdown links become links between articles, and
+`![[image.png]]` is copied into `attachments/`. `.obsidian`, `.trash` and `.git` are ignored. A link to
+a note that is not part of the run is left as written; it is not silently turned into text.
 
 ## The import is running, the bar reached 100%, and it does not finish. Is it hung?
 

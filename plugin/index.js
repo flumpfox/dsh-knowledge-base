@@ -1,5 +1,5 @@
 /**
- * knowledge-base: model-facing tools over the configured Confluence sources.
+ * knowledge-base: model-facing tools over the configured knowledge-base sources.
  *
  * Every source owns a separate knowledge base (its own `kb.sqlite` and articles),
  * so answers can cite which wiki a fact came from and two imports never mix. A
@@ -12,7 +12,7 @@ import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { mergeHits, sourcesFor } from './lib/registry.js'
-import { articlePath, pageUrl } from './lib/core.js'
+import { articlePath, sourceArticleUrl } from './lib/core.js'
 import { loadSources, registerSettingsUi, translator, workspaceIdFor } from './server.js'
 
 export const name = 'knowledge-base-tools'
@@ -51,7 +51,8 @@ async function loadDefineTool(ctx) {
   return null
 }
 
-const SKIP_DIRS = new Set(['raw', 'attachments', '.git', 'node_modules'])
+const SKIP_DIRS = new Set(['.git', 'node_modules'])
+const SKIP_TOP_DIRS = new Set(['raw', 'attachments'])
 const KB_ROOT_HINT = 'Sources and their bases are configured in Settings → Knowledge base'
 
 /**
@@ -102,7 +103,9 @@ function newestArticle(root) {
     for (const entry of entries) {
       const full = join(dir, entry.name)
       if (entry.isDirectory()) {
-        if (!SKIP_DIRS.has(entry.name)) walk(full, depth + 1)
+        const ownDir = SKIP_DIRS.has(entry.name)
+          || (depth === 0 && SKIP_TOP_DIRS.has(entry.name))
+        if (!ownDir) walk(full, depth + 1)
         continue
       }
       if (!entry.name.endsWith('.md') || entry.name === 'INDEX.md' || entry.name === 'README.md') continue
@@ -278,7 +281,7 @@ export async function apply(ctx) {
             snippet: String(row.snip || '').replace(/\s+/g, ' ').trim(),
             path: String(row.path || ''),
             root: base.root,
-            sourceUrl: pageUrl(base.baseUrl, row.id, base.type),
+            sourceUrl: sourceArticleUrl(base, row.id),
           }))
         } finally {
           db.close()

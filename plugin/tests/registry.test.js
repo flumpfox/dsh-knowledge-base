@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
-  blankSource, kindLockedFor, mergeHits, normalizeRegistry, normalizeSource, slugify, sourceIdsFor, sourcesFor,
-  uniqueId, urlLockedFor,
+  blankSource, kindLockedFor, locationLockedFor, mergeHits, normalizeRegistry, normalizeSource,
+  slugify, sourceIdsFor, sourcesFor, uniqueId, urlLockedFor,
 } from '../lib/registry.js'
 
 test('source ids are safe, unique, and derived from the name', () => {
@@ -175,4 +175,66 @@ test('service names are not used as source ids', () => {
   assert.equal(uniqueId('exports', []), 'exports-source')
   assert.equal(uniqueId('knowledge-sources', []), 'knowledge-sources-source')
   assert.equal(uniqueId('exports', ['exports-source']), 'exports-source-2')
+})
+
+test('an Obsidian source keeps its transport, folder and repository', () => {
+  const folder = normalizeSource({
+    ...blankSource('notes', 'Notes'),
+    type: 'obsidian',
+    source: 'api',
+    vaultPath: 'C:\\vaults\\notes',
+    auth: 'basic',
+    baseUrl: 'https://ignored.example.local',
+  })
+  assert.equal(folder.type, 'obsidian')
+  assert.equal(folder.source, 'folder', 'an Obsidian source is a folder when no repo is set')
+  assert.equal(folder.auth, 'bearer', 'an Obsidian source has no basic mode')
+  assert.equal(folder.vaultPath, 'C:\\vaults\\notes')
+  assert.equal(folder.baseUrl, 'https://ignored.example.local', 'fields of other kinds are kept, not used')
+
+  const repo = normalizeSource({
+    ...blankSource('repo', 'Repo'),
+    type: 'obsidian',
+    source: 'git',
+    gitUrl: 'https://github.com/owner/vault.git',
+    gitRef: 'main',
+    gitSubdir: 'notes',
+  })
+  assert.equal(repo.source, 'git')
+  assert.equal(repo.gitRef, 'main')
+  assert.equal(repo.gitSubdir, 'notes')
+
+  const basicRepo = normalizeSource({
+    ...blankSource('repo-basic', 'Repo basic'),
+    type: 'obsidian',
+    source: 'git',
+    gitUrl: 'https://github.com/owner/vault.git',
+    auth: 'basic',
+  })
+  assert.equal(basicRepo.auth, 'basic', 'a repository keeps its login/password mode')
+  const basicFolder = normalizeSource({
+    ...blankSource('folder-basic', 'Folder basic'),
+    type: 'obsidian',
+    source: 'folder',
+    vaultPath: 'C:\\vaults\\notes',
+    auth: 'basic',
+  })
+  assert.equal(basicFolder.auth, 'bearer', 'a folder has no credentials to save')
+
+  const inferred = normalizeSource({ ...blankSource('x', 'X'), type: 'obsidian', gitUrl: 'git@host:o/r.git' })
+  assert.equal(inferred.source, 'git', 'a repository address means a git source')
+
+  // A Confluence source may still come from a file; a Jira one may not.
+  assert.equal(normalizeSource({ ...blankSource('c'), type: 'confluence', source: 'folder' }).source, 'api')
+  assert.equal(normalizeSource({ ...blankSource('j'), type: 'jira', source: 'git' }).source, 'api')
+})
+
+test('an Obsidian location is frozen by an import and permanently by an archive', () => {
+  const fresh = normalizeSource({ ...blankSource('n'), type: 'obsidian', source: 'folder' })
+  assert.equal(locationLockedFor(fresh), false)
+  assert.equal(locationLockedFor({ ...fresh, lastSuccess: '2026-01-01T00:00:00Z' }), true)
+  assert.equal(locationLockedFor({ ...fresh, imported: true, lastSuccess: '' }), true,
+    'an imported base keeps its origin even when cleared')
+  // The lock is about provenance, not about the kind: a file source has none.
+  assert.equal(locationLockedFor({ ...blankSource('f'), source: 'file', lastSuccess: '' }), false)
 })

@@ -44,6 +44,29 @@ sources behave as they did. Jira is a new kind of source, not a change to the ol
 
 Bases and credentials stay where they are: no source has to be recreated and no archive re-imported.
 
+## From 1.1.0 to 1.2.0
+
+The base format, the registry file, the credential keys and the archive markers are unchanged:
+existing Confluence and Jira sources keep working. Obsidian is a new kind of source.
+
+1. Sync the engine first: `npm run check-skill -- --sync` (or unpack the new `skill.zip` into
+   `%USERPROFILE%\.dsh\skills\knowledge-base\`). A 1.2.0 Host may pass `--kind obsidian`, `--vault`,
+   `--ref` and `--path`; a 1.1.0 engine does not know them, and it ignores the
+   `OBSIDIAN_GIT_USER` / `OBSIDIAN_GIT_PASSWORD` pair, so a repository that needs a login would
+   fail as anonymous. Confluence and Jira arguments did not change.
+2. Install the 1.2.0 bundle and restart the app.
+3. Settings → Knowledge base → New source → kind “Obsidian”. For a local folder choose the vault
+   folder and press “Check folder” — the top-level folders become the space picker. For a repository
+   enter its HTTP(S) or SSH address, optionally a branch and a subfolder, and save a token or a
+   login and password if it is private; “Check repository” lists its branches and tags.
+4. Import. The run reads every `*.md` note, copies embedded files into the base and writes articles
+   like any other source. The first import is a full pass; later scheduled runs re-read the whole
+   vault (the folder or the updated mirror) and the diff decides what changed.
+
+A base restored from an archive keeps the location it came with, and that location stays read-only —
+create a new source to point at a vault on this machine. Clearing the base of an ordinary Obsidian
+source releases its location, just like clearing a Confluence base releases its URL.
+
 ## From an earlier 1.x release
 
 Pull the repository, run `npm test` and `npm run pack`, install the new bundle and restart the app

@@ -1,13 +1,13 @@
 /**
- * Pure registry logic for multiple Confluence sources.
+ * Pure registry logic for knowledge-base sources.
  *
  * One registry file lists every source (each with its own knowledge-base root),
  * which one is the default, and which ordered set of sources a workspace gets.
  * Nothing here touches the filesystem: the Host passes paths in and writes the
  * result out, so every rule below is testable with plain objects.
  *
- * A source is "one wiki → one base": its own `kb.sqlite`, its own manifest, its
- * own schedule and its own job. Two servers never share a base, so an import
+ * A source is "one system → one base": its own `kb.sqlite`, its own manifest,
+ * its own schedule and its own job. Two servers never share a base, so an import
  * from one can never tombstone pages of the other.
  */
 
@@ -19,12 +19,16 @@ export function blankSource(id, name = '') {
     id,
     name: name || id,
     // One base holds one system's articles: `type` says whose, `source` says how
-    // they arrive (a server pull or a file on disk).
+    // they arrive (a server pull, a file on disk, an Obsidian folder or a repo).
     type: 'confluence',
     source: 'api',
     auth: 'bearer',
     baseUrl: '',
     filePath: '',
+    vaultPath: '',
+    gitUrl: '',
+    gitRef: '',
+    gitSubdir: '',
     jql: '',
     spaces: [],
     spacesAll: false,
@@ -42,11 +46,12 @@ export function blankSource(id, name = '') {
   }
 }
 
-const TEXT_FIELDS = ['name', 'type', 'source', 'auth', 'baseUrl', 'filePath', 'jql', 'root',
-  'lastSuccess', 'lastFull', 'lastError', 'taskId', 'locale']
+const TEXT_FIELDS = ['name', 'type', 'source', 'auth', 'baseUrl', 'filePath', 'vaultPath',
+  'gitUrl', 'gitRef', 'gitSubdir', 'jql', 'root', 'lastSuccess', 'lastFull', 'lastError',
+  'taskId', 'locale']
 const ONE_OF = {
-  type: ['confluence', 'jira'],
-  source: ['api', 'file'],
+  type: ['confluence', 'jira', 'obsidian'],
+  source: ['api', 'file', 'folder', 'git'],
   auth: ['bearer', 'basic'],
 }
 
@@ -87,8 +92,19 @@ export function normalizeSource(input, fallbackId = 'source') {
   for (const [field, allowed] of Object.entries(ONE_OF)) {
     if (!allowed.includes(source[field])) source[field] = allowed[0]
   }
-  // Jira has no export archive to import: its articles always come from the API.
+  // The transport belongs to the kind: Jira is always a server pull, a Confluence
+  // base comes from the API or an export, an Obsidian base from a folder or a repo.
   if (source.type === 'jira') source.source = 'api'
+  else if (source.type === 'obsidian') {
+    if (source.source !== 'folder' && source.source !== 'git') {
+      source.source = source.gitUrl ? 'git' : 'folder'
+    }
+    // A repository takes a token or a login and password; a local folder needs
+    // no credentials at all.
+    if (source.source === 'folder') source.auth = 'bearer'
+  } else if (source.source !== 'file') {
+    source.source = 'api'
+  }
   source.name = source.name.trim() || id
   source.spaces = Array.isArray(input?.spaces) ? input.spaces.map(String).slice(0, 2000) : []
   source.spacesAll = Boolean(input?.spacesAll)
@@ -128,6 +144,18 @@ export function urlLockedFor(source) {
  * like the base URL.
  */
 export function kindLockedFor(source) {
+  return Boolean(source?.imported) || Boolean(source?.lastSuccess)
+}
+
+/**
+ * Whether an Obsidian source's location is frozen.
+ *
+ * An article records where it came from: `file:///…/Note.md` or a repository
+ * blob address. Repointing the folder or the repository after an import would
+ * make the local base claim a vault that never produced it, so the location is
+ * frozen exactly like a Confluence base URL, and released with the base.
+ */
+export function locationLockedFor(source) {
   return Boolean(source?.imported) || Boolean(source?.lastSuccess)
 }
 

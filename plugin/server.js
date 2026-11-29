@@ -1,37 +1,47 @@
 /**
- * Host half of the Confluence knowledge base settings page.
+ * Host half of the knowledge base settings page.
  *
  * Several sources can be configured, each with its own knowledge base, its own
  * schedule and its own import job: one wiki never writes into another's base, so
  * an import can only ever tombstone pages of its own source. One source is the
  * default; a workspace may instead bind an ordered set of sources.
  *
- * Two data-source kinds drive the same engine:
- *   api  — a Confluence URL plus either a Personal Access Token (`Bearer`, Data
- *          Center) or a user and password (`Basic`, every Server);
- *   file — an HTML export zip on disk, imported with no credentials at all.
+ * Three source kinds drive the same engine:
+ *   confluence — a Server / Data Center URL with a token (`Bearer`) or a user
+ *                and password (`Basic`), or an HTML export zip on disk;
+ *   jira       — a Server / Data Center URL with a token or a user and password,
+ *                narrowed by projects or a JQL query;
+ *   obsidian   — a local vault folder or a git repository, read whole on every
+ *                run; a private repository takes a token or a user and password.
  *
  * `kb.py --progress` prints `PROGRESS <done>/<total> <space>` on stderr; those
  * lines feed `GET …/job`, which the page polls while an import runs.
  */
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync, chmodSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
   ProgressState, clampInt, dueMode, elapsedMs, interpolate, normalizeBaseUrl,
-  parseImportSummary, parseInspect, parsePhaseLine, validateBaseUrl,
+  parseImportSummary, parseInspect, parsePhaseLine, validateBaseUrl, validateGitUrl,
 } from './lib/core.js'
 import {
-  blankSource, kindLockedFor, normalizeRegistry, normalizeSource, slugify, sourceIdsFor, uniqueId,
-  urlLockedFor,
+  blankSource, kindLockedFor, locationLockedFor, normalizeRegistry, normalizeSource, slugify,
+  sourceIdsFor, uniqueId, urlLockedFor,
 } from './lib/registry.js'
 
 const PREFIX = '/x-knowledge-base'
 const JOB_LINES = 200
 const LANGUAGES = new Set(['en', 'ru'])
+// Secrets that may sit in the Host's own environment. A child process must get
+// only the credentials this run resolved, never an ambient one — especially a
+// git token sent to whatever repository address the page happens to hold.
+const CREDENTIAL_ENV = [
+  'CONFLUENCE_TOKEN', 'CONFLUENCE_PASSWORD', 'JIRA_TOKEN', 'JIRA_PASSWORD',
+  'OBSIDIAN_GIT_TOKEN', 'OBSIDIAN_GIT_USER', 'OBSIDIAN_GIT_PASSWORD',
+]
 const PLUGIN_DIR = fileURLToPath(new URL('.', import.meta.url))
 // One version for the package, the User-Agent and the report header.
 function pluginVersion() {
@@ -72,6 +82,35 @@ function baseInsideKb(root) {
   const rel = relative(base, target)
   if (!rel || rel.startsWith('..') || isAbsolute(rel)) return ''
   return target
+}
+
+/**
+ * Remove a base directory, including a git mirror's read-only object files.
+ *
+ * `git clone` marks `.git/objects` files read-only on Windows; `rmSync` then
+ * fails with EPERM and a deleted source would leave its mirror behind. Clear the
+ * attribute and retry per entry before the real removal.
+ */
+function removeTree(directory) {
+  const unlock = target => {
+    let entries
+    try {
+      entries = readdirSync(target, { withFileTypes: true })
+    } catch {
+      return
+    }
+    for (const entry of entries) {
+      const full = join(target, entry.name)
+      try {
+        // A directory needs execute to be traversed; 0o666 would make it
+        // inaccessible on POSIX, where this cleanup also has to work.
+        chmodSync(full, entry.isDirectory() ? 0o777 : 0o666)
+      } catch { /* not every entry is writable */ }
+      if (entry.isDirectory()) unlock(full)
+    }
+  }
+  try { unlock(directory) } catch { /* the removal below still reports */ }
+  rmSync(directory, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 })
 }
 
 function loadRegistry() {
@@ -354,7 +393,7 @@ function enginePath() {
 }
 
 /** Run one engine command and collect its output; never throws on a non-zero exit. */
-function runEngine(args, timeoutMs = 600_000) {
+function runEngine(args, timeoutMs = 600_000, envExtra = {}) {
   return new Promise(resolve => {
     let stdout = ''
     let stderr = ''
@@ -366,8 +405,10 @@ function runEngine(args, timeoutMs = 600_000) {
     }
     let child
     try {
+      const env = { ...process.env, PYTHONIOENCODING: 'utf-8' }
+      for (const key of CREDENTIAL_ENV) delete env[key]
       child = spawn(pythonPath(), [enginePath(), ...args], {
-        env: { ...process.env, PYTHONIOENCODING: 'utf-8' },
+        env: { ...env, ...envExtra },
         windowsHide: true,
       })
     } catch (error) {
@@ -407,23 +448,40 @@ function lastEngineJson(stdout) {
   return null
 }
 
+/** Run `kb.py inspect` in whatever shape the source needs; never a secret in argv. */
+async function inspectWith(args, fallbackCode, envExtra = {}) {
+  const result = await runEngine(['inspect', ...args, '--json'], 120_000, envExtra)
+  const parsed = parseInspect(result.stdout)
+  return parsed.ok ? parsed : { ...parsed, code: parsed.code || fallbackCode, detail: result.stderr.trim().slice(0, 400) }
+}
+
 function inspectArchive(path) {
-  return new Promise(resolve => {
-    if (!path) {
-      resolve({ ok: false, code: 'file-missing' })
-      return
-    }
-    const child = spawn(pythonPath(), [enginePath(), 'inspect', '--zip', path, '--json'], { windowsHide: true })
-    let stdout = ''
-    let stderr = ''
-    child.stdout.on('data', chunk => { stdout += String(chunk) })
-    child.stderr.on('data', chunk => { stderr += String(chunk) })
-    child.on('error', error => resolve({ ok: false, code: 'file-unreadable', detail: error.message }))
-    child.on('close', () => {
-      const parsed = parseInspect(stdout)
-      resolve(parsed.ok ? parsed : { ...parsed, detail: stderr.trim().slice(0, 400) })
-    })
-  })
+  if (!path) return { ok: false, code: 'file-missing' }
+  return inspectWith(['--zip', path], 'file-unreadable')
+}
+
+/** Validate a local Obsidian folder and list its top-level folders as spaces. */
+function inspectVault(path) {
+  if (!path) return { ok: false, code: 'vault-missing' }
+  return inspectWith(['--vault', path], 'vault-unreadable')
+}
+
+/**
+ * Validate a git remote and list its refs.
+ *
+ * Credentials travel in the engine's environment: `git` itself must never see a
+ * secret in an argument, where a process list or an error message would keep it.
+ * A token and a login/password pair are alternatives; the pair wins.
+ */
+function inspectGit(url, ref = '', auth = {}) {
+  if (!url) return { ok: false, code: 'git-url' }
+  const args = ['--git', url]
+  if (ref) args.push('--ref', String(ref))
+  const env = {}
+  if (auth.token) env.OBSIDIAN_GIT_TOKEN = auth.token
+  if (auth.user) env.OBSIDIAN_GIT_USER = auth.user
+  if (auth.password) env.OBSIDIAN_GIT_PASSWORD = auth.password
+  return inspectWith(args, 'git-failed', env)
 }
 
 // ---------------------------------------------------------------------------
@@ -433,6 +491,11 @@ function inspectArchive(path) {
 const jobs = new Map()
 const trackers = new Map()
 const children = new Map()
+// Sources with a start in flight. The job becomes `running` only after the
+// credential and identity checks, which await the network; without this claim
+// two POSTs (or a POST and the hourly timer) both pass the check and spawn two
+// engines against one manifest and one index.
+const starting = new Set()
 // The file a run watches for a stop request; one per source, next to its base.
 const cancelMarkers = new Map()
 
@@ -497,7 +560,9 @@ async function publishReport(ctx, source, run, registry) {
   if (!schedule) return { state: 'unavailable', code: 'task.unavailable' }
   const t = translator(run.locale ?? source.locale)
   const stats = run.stats ?? {}
-  const target = run.source === 'file' ? source.filePath : source.baseUrl
+  const target = run.type === 'obsidian'
+    ? (run.source === 'git' ? source.gitUrl : source.vaultPath)
+    : (run.source === 'file' ? source.filePath : source.baseUrl)
   const durationSeconds = Math.max(1, Math.round((run.durationMs || 0) / 1000))
   const duration = durationSeconds >= 60
     ? t('duration.minutes', {
@@ -574,6 +639,20 @@ function hostTimeZone() {
   }
 }
 
+/**
+ * The engine reports a failure as `error: <code>: <detail>` on stderr. A known
+ * code becomes the same localized message "Check" shows; anything else stays an
+ * exit code with the number.
+ */
+function engineErrorCode(stderr) {
+  const lines = String(stderr || '').split(/\r?\n/)
+  for (let index = lines.length - 1; index >= 0; index -= 1) {
+    const match = /^error:\s*([a-z0-9-]+):/.exec(lines[index].trim())
+    if (match && INSPECT_CODES[match[1]]) return match[1]
+  }
+  return ''
+}
+
 async function finish(ctx, sourceId, code, spawnError) {
   const job = jobOf(sourceId)
   const registry = loadRegistry()
@@ -588,7 +667,10 @@ async function finish(ctx, sourceId, code, spawnError) {
   } else if (state === 'cancelled') {
     job.error = { code: 'error.cancelled', params: {} }
   } else if (code !== 0) {
-    job.error = { code: 'error.exit', params: { code: String(code) } }
+    const engineCode = engineErrorCode(job.stderr)
+    job.error = engineCode
+      ? { code: INSPECT_CODES[engineCode], params: {} }
+      : { code: 'error.exit', params: { code: String(code) } }
   }
   job.state = state
   // The stage describes a running engine; a finished job keeps the counters only.
@@ -631,11 +713,9 @@ async function finish(ctx, sourceId, code, spawnError) {
 function spawnImport(source, { mode, locale, auth }) {
   const args = [enginePath(), '--kb', source.root]
   const env = { ...process.env, PYTHONIOENCODING: 'utf-8' }
-  delete env.CONFLUENCE_TOKEN
-  delete env.CONFLUENCE_PASSWORD
-  delete env.JIRA_TOKEN
-  delete env.JIRA_PASSWORD
+  for (const key of CREDENTIAL_ENV) delete env[key]
   const jira = source.type === 'jira'
+  const obsidian = source.type === 'obsidian'
   // A stop request is a file, because Windows has no signal a handler can catch:
   // `kill` there is TerminateProcess, which loses the whole run. The marker is
   // cleared before every start, so a crash cannot poison the next run.
@@ -655,8 +735,30 @@ function spawnImport(source, { mode, locale, auth }) {
   if (source.source === 'api' && auth?.kind === 'basic' && auth.user) {
     env[jira ? 'JIRA_PASSWORD' : 'CONFLUENCE_PASSWORD'] = auth.password
   }
+  if (obsidian && source.source === 'git') {
+    // One credential per source: a token or a login/password pair, whichever
+    // mode the page saved. Both reach git through the environment only.
+    if (auth?.kind === 'basic' && auth.user) {
+      env.OBSIDIAN_GIT_USER = auth.user
+      env.OBSIDIAN_GIT_PASSWORD = auth.password
+    } else if (auth?.token) {
+      env.OBSIDIAN_GIT_TOKEN = auth.token
+    }
+  }
 
-  if (source.source === 'api') {
+  if (obsidian) {
+    if (source.source === 'git') {
+      args.push('fetch', '--kind', 'obsidian', '--url', source.gitUrl,
+        '--progress', '--cancel-file', cancelFile)
+      if (source.gitRef) args.push('--ref', source.gitRef)
+      if (source.gitSubdir) args.push('--path', source.gitSubdir)
+    } else {
+      args.push('import', '--kind', 'obsidian', '--vault', source.vaultPath,
+        '--progress', '--cancel-file', cancelFile)
+    }
+    const spaces = source.spacesAll ? [] : (source.spaces || [])
+    if (spaces.length) args.push('--spaces', spaces.join(','))
+  } else if (source.source === 'api') {
     const base = normalizeBaseUrl(source.baseUrl)
     args.push('fetch', '--url', base, '--progress')
     // Only the Jira path honours the stop marker; a Confluence pull is still ended
@@ -729,14 +831,73 @@ function spawnImport(source, { mode, locale, auth }) {
   })
 }
 
-async function startImport(ctx, source, { full, locale }) {
-  if (jobOf(source.id).state === 'running') {
+async function startImport(ctx, source, options) {
+  if (starting.has(source.id) || jobOf(source.id).state === 'running') {
     const error = new Error('busy')
     error.code = 'import.busy'
     throw error
   }
+  starting.add(source.id)
+  try {
+    return await startImportLocked(ctx, source, options)
+  } finally {
+    starting.delete(source.id)
+  }
+}
+
+async function startImportLocked(ctx, source, { full, locale }) {
   let auth = { kind: source.auth, configured: false }
-  if (source.source === 'api') {
+  if (source.type === 'obsidian') {
+    if (source.source === 'git') {
+      const checked = validateGitUrl(source.gitUrl)
+      if (!checked.ok) {
+        const error = new Error(checked.code)
+        error.code = GIT_URL_CODES[checked.code] || 'error.gitUrlInvalid'
+        throw error
+      }
+      const ref = String(source.gitRef || '')
+      const subdir = String(source.gitSubdir || '').replace(/\\/g, '/')
+      if (ref.startsWith('-') || /[\u0000-\u001f]/.test(ref)) {
+        const error = new Error('git ref')
+        error.code = 'error.gitRefInvalid'
+        throw error
+      }
+      if (subdir.startsWith('-') || subdir.split('/').includes('..')) {
+        const error = new Error('git path')
+        error.code = 'error.gitPathInvalid'
+        throw error
+      }
+      // A public repository needs no token. When one is saved it is handed to
+      // git through the environment; only the Host ever sees the secret.
+      auth = await resolveAuth(ctx, source)
+    } else {
+      if (!source.vaultPath) {
+        const error = new Error('no folder')
+        error.code = 'error.vaultPathMissing'
+        throw error
+      }
+      if (!isAbsolute(source.vaultPath)) {
+        // A relative path would resolve against the Host's install directory,
+        // not the folder the user picked, and the article's file:// URL would be
+        // wrong for ever.
+        const error = new Error('relative folder')
+        error.code = 'error.pathNotAbsolute'
+        throw error
+      }
+      try {
+        if (!statSync(source.vaultPath).isDirectory()) {
+          const error = new Error('not a folder')
+          error.code = 'error.vaultNotDir'
+          throw error
+        }
+      } catch (error) {
+        if (error?.code && String(error.code).startsWith('error.')) throw error
+        const missing = new Error('folder missing')
+        missing.code = 'error.vaultMissing'
+        throw missing
+      }
+    }
+  } else if (source.source === 'api') {
     const checked = validateBaseUrl(source.baseUrl)
     if (!checked.ok) {
       const error = new Error(checked.code)
@@ -773,6 +934,11 @@ async function startImport(ctx, source, { full, locale }) {
       error.code = 'error.filePathMissing'
       throw error
     }
+    if (!isAbsolute(source.filePath)) {
+      const error = new Error('relative file')
+      error.code = 'error.pathNotAbsolute'
+      throw error
+    }
     if (!existsSync(source.filePath)) {
       const error = new Error('file missing')
       error.code = 'error.fileMissing'
@@ -785,7 +951,12 @@ async function startImport(ctx, source, { full, locale }) {
   job.source = source.source
   job.type = source.type
   job.phase = ''
-  job.mode = full ? 'full' : 'incremental'
+  // A file, a vault folder and a repository have no incremental mode: every run
+  // reads the whole source, and the diff decides what changed. Calling that run
+  // "incremental" in the report would be a lie.
+  const wholeSource = source.source === 'file' || source.source === 'folder'
+    || source.source === 'git'
+  job.mode = wholeSource || full ? 'full' : 'incremental'
   job.locale = LANGUAGES.has(locale) ? locale : source.locale
   job.startedAt = new Date().toISOString()
   jobs.set(source.id, job)
@@ -814,7 +985,7 @@ function cancelImport(sourceId) {
   }
   const marker = cancelMarkers.get(sourceId)
   const firstPress = !job.cancelling
-  const graceful = firstPress && marker && job.type === 'jira'
+  const graceful = firstPress && marker && (job.type === 'jira' || job.type === 'obsidian')
   job.cancelling = true
   if (graceful) {
     // Stop at the next page boundary and keep what is already written, on every
@@ -910,7 +1081,14 @@ function sameOrigin(req, advertised) {
     }
     if (url.protocol === 'dsh-app:') return { ok: true, reason: 'desktop-shell' }
     if (url.protocol !== 'http:' && url.protocol !== 'https:') continue
-    if (host && url.host === host) return { ok: true, reason: 'same-host' }
+    // A matching Host alone proves nothing: a page on evil.example can rebind
+    // that name to 127.0.0.1 and send a matching Origin. Accept the same-host
+    // branch only for a loopback listener; a real LAN origin is covered by the
+    // advertised address below.
+    if (host && url.host === host
+      && LOOPBACK.has(String(host).replace(/:\d+$/, ''))) {
+      return { ok: true, reason: 'same-host' }
+    }
     if (advertised && url.host === advertised) return { ok: true, reason: 'advertised' }
     if (host && LOOPBACK.has(url.hostname) && LOOPBACK.has(String(host).replace(/:\d+$/, ''))) {
       const port = (value) => (/:(\d+)$/.exec(value) || [])[1] || ''
@@ -942,10 +1120,33 @@ const INSPECT_CODES = {
   'file-not-zip': 'error.fileNotZip',
   'file-no-pages': 'error.fileNoPages',
   'file-unreadable': 'error.fileUnreadable',
+  'vault-missing': 'error.vaultMissing',
+  'vault-not-dir': 'error.vaultNotDir',
+  'vault-no-notes': 'error.vaultNoNotes',
+  'vault-unreadable': 'error.vaultUnreadable',
+  'git-url': 'error.gitUrlEmpty',
+  'git-invalid': 'error.gitUrlInvalid',
+  'git-scheme': 'error.gitScheme',
+  'git-ref-invalid': 'error.gitRefInvalid',
+  'git-path-invalid': 'error.gitPathInvalid',
+  'git-missing': 'error.gitMissing',
+  'git-auth': 'error.gitAuth',
+  'git-not-found': 'error.gitNotFound',
+  'git-network': 'error.gitNetwork',
+  'git-ref-missing': 'error.gitRefMissing',
+  'git-failed': 'error.gitFailed',
 }
 
-function inspectKey(code) {
-  return INSPECT_CODES[code] ?? 'error.fileUnreadable'
+function inspectKey(code, fallback = 'error.fileUnreadable') {
+  return INSPECT_CODES[code] ?? fallback
+}
+
+/** Codes `validateGitUrl` returns are keys; the page needs one error key each. */
+const GIT_URL_CODES = {
+  'git.empty': 'error.gitUrlEmpty',
+  'git.invalid': 'error.gitUrlInvalid',
+  'git.credentials': 'error.gitUrlCredentials',
+  'git.scheme': 'error.gitScheme',
 }
 
 function fileSummary(path) {
@@ -968,10 +1169,16 @@ function publicSource(source, registry, extra = {}) {
     baseUrl: source.baseUrl,
     filePath: source.filePath,
     file: source.filePath ? fileSummary(source.filePath) : null,
+    vaultPath: source.vaultPath,
+    vault: source.vaultPath ? fileSummary(source.vaultPath) : null,
+    gitUrl: source.gitUrl,
+    gitRef: source.gitRef,
+    gitSubdir: source.gitSubdir,
     spaces: source.spaces,
     spacesAll: source.spacesAll,
     jql: source.jql,
     kindLocked: kindLockedFor(source),
+    locationLocked: locationLockedFor(source),
     root: source.root,
     schedule: source.schedule,
     lastSuccess: source.lastSuccess,
@@ -999,7 +1206,10 @@ function countArticles(root) {
     for (const entry of entries) {
       const full = join(dir, entry.name)
       if (entry.isDirectory()) {
-        if (!['raw', 'attachments', '.git', 'node_modules'].includes(entry.name)) walk(full, depth + 1)
+        const topLevel = depth === 0
+        const ownDir = entry.name === '.git' || entry.name === 'node_modules'
+          || (topLevel && (entry.name === 'raw' || entry.name === 'attachments'))
+        if (!ownDir) walk(full, depth + 1)
         continue
       }
       if (entry.name.endsWith('.md') && entry.name !== 'INDEX.md' && entry.name !== 'README.md') {
@@ -1024,6 +1234,9 @@ function sourceList(registry) {
     auth: source.auth,
     baseUrl: source.baseUrl,
     filePath: source.filePath,
+    vaultPath: source.vaultPath,
+    gitUrl: source.gitUrl,
+    gitRef: source.gitRef,
     jql: source.jql,
     root: source.root,
     isDefault: source.id === registry.defaultId,
@@ -1288,17 +1501,21 @@ function finishExport(job, code, stdout, stderr, metaFile, out) {
   const answer = lastEngineJson(stdout)
   job.finishedAt = new Date().toISOString()
   job.child = null
-  if (job.cancelling) {
-    job.state = 'cancelled'
-    job.error = { code: 'error.cancelled', params: {} }
-    try { rmSync(out, { force: true }) } catch { /* best effort */ }
-  } else if (code === 0 && answer?.ok) {
+  if (code === 0 && answer?.ok) {
+    // A run that finished before the cancel landed is a success, not a
+    // cancellation: reporting it cancelled would hide a valid archive.
     job.state = 'done'
     job.bytes = answer.bytes ?? 0
     job.articles = answer.articles ?? 0
     job.files = answer.files ?? 0
     job.progress = { done: 1, total: 1, percent: 100 }
     job.error = null
+  } else if (job.cancelling) {
+    job.state = 'cancelled'
+    job.error = { code: 'error.cancelled', params: {} }
+    // Never remove `out` here: the user may have confirmed replacing an older
+    // archive, and the engine renames the new file only on success. A cancelled
+    // pack must leave the previous archive untouched.
   } else {
     job.state = 'error'
     job.error = {
@@ -1365,6 +1582,10 @@ function exportMetadata(source) {
     type: source.type,
     source: source.source,
     baseUrl: source.baseUrl,
+    vaultPath: source.vaultPath,
+    gitUrl: source.gitUrl,
+    gitRef: source.gitRef,
+    gitSubdir: source.gitSubdir,
     jql: source.jql,
     spaces: source.spaces,
     spacesAll: Boolean(source.spacesAll),
@@ -1401,7 +1622,16 @@ async function importBase(registry, filePath) {
   const name = String(meta.name || '').trim() || 'Imported'
   const id = uniqueId(name, registry.sources.map(source => source.id))
   const root = join(kbHome(), id)
-  const kind = meta.source === 'file' ? 'file' : 'api'
+  const type = meta.type === 'jira' ? 'jira' : meta.type === 'obsidian' ? 'obsidian' : 'confluence'
+  const kind = type === 'obsidian'
+    ? (meta.source === 'git' ? 'git' : 'folder')
+    : (meta.source === 'file' ? 'file' : 'api')
+  if (type === 'obsidian' && kind === 'git') {
+    // A hand-made archive is still untrusted input: its address must not be a
+    // git transport helper, and it is frozen for the rest of the source's life.
+    const checked = validateGitUrl(meta.gitUrl || '')
+    if (!checked.ok) throw codedError('error.gitUrlInvalid', 'gitUrl')
+  }
   let baseUrl = ''
   if (kind === 'api') {
     const url = validateBaseUrl(meta.baseUrl || '')
@@ -1411,15 +1641,19 @@ async function importBase(registry, filePath) {
   const unpacked = await runEngine(['--kb', root, 'unpack', '--archive', path, '--json'])
   const done = lastEngineJson(unpacked.stdout)
   if (!done?.ok) {
-    try { rmSync(root, { recursive: true, force: true }) } catch { /* best effort */ }
+    try { removeTree(root) } catch { /* best effort */ }
     throw codedError('error.importFailed', String(done?.detail || unpacked.stderr).slice(0, 200))
   }
   const created = normalizeSource({
     ...blankSource(id, name),
     name,
-    type: meta.type === 'jira' ? 'jira' : 'confluence',
+    type,
     source: kind,
     baseUrl,
+    vaultPath: String(meta.vaultPath || ''),
+    gitUrl: String(meta.gitUrl || ''),
+    gitRef: String(meta.gitRef || ''),
+    gitSubdir: String(meta.gitSubdir || ''),
     jql: String(meta.jql || ''),
     spaces: Array.isArray(meta.spaces) ? meta.spaces.map(String).slice(0, 2000) : [],
     spacesAll: Boolean(meta.spacesAll),
@@ -1427,7 +1661,7 @@ async function importBase(registry, filePath) {
     locale: LANGUAGES.has(meta.locale) ? meta.locale : 'en',
     lastSuccess: String(meta.lastSuccess || ''),
     lastFull: String(meta.lastFull || ''),
-    // The base arrived with its URL: that URL is part of the content and is
+    // The base arrived with its origin: that origin is part of the content and is
     // frozen from now on.
     imported: true,
     root,
@@ -1463,7 +1697,66 @@ export function registerSettingsUi(ctx) {
     async test(source, registry, body) {
       // The page tests the kind, the mode and the credentials it is showing, not
       // the saved ones.
-      const type = body.type === 'jira' ? 'jira' : body.type === 'confluence' ? 'confluence' : source.type
+      const type = ['jira', 'confluence', 'obsidian'].includes(body.type) ? body.type : source.type
+      if (type === 'obsidian') {
+        const kind = (body.source ?? source.source) === 'git' ? 'git' : 'folder'
+        if (kind === 'folder') {
+          const path = String(body.vaultPath ?? source.vaultPath ?? '').trim()
+          const result = await inspectVault(path)
+          if (!result.ok) {
+            return failure(inspectKey(result.code, 'error.vaultUnreadable'),
+              { detail: result.detail || result.message || '' })
+          }
+          return {
+            ok: true,
+            source: 'folder',
+            type: 'obsidian',
+            spaces: (result.spaces || []).map(space => ({ key: space.key, name: space.name, pages: space.pages })),
+            notes: result.notes ?? 0,
+            pages: result.notes ?? 0,
+            bytes: result.bytes ?? 0,
+            unsorted: 0,
+          }
+        }
+        const url = String(body.gitUrl ?? source.gitUrl ?? '').trim()
+        const checked = validateGitUrl(url)
+        if (!checked.ok) return failure(GIT_URL_CODES[checked.code] || 'error.gitUrlInvalid')
+        const ref = String(body.gitRef ?? source.gitRef ?? '').trim()
+        if (ref.startsWith('-') || /[\u0000-\u001f]/.test(ref)) {
+          return failure('error.gitRefInvalid')
+        }
+        // A typed secret wins; an empty field means "use the stored one", the
+        // same rule as the Confluence check. A public repository needs neither.
+        const mode = body.auth === 'basic' ? 'basic' : body.auth === 'bearer' ? 'bearer' : source.auth
+        const saved = await resolveAuth(ctx, { ...source, auth: mode })
+        const typedUser = String(body.user ?? '').trim()
+        const typedPassword = String(body.password ?? '')
+        const typedToken = String(body.token ?? '').trim()
+        const auth = mode === 'basic'
+          ? {
+            user: typedUser || String(saved.user || '').trim(),
+            password: typedPassword || String(saved.password || ''),
+          }
+          : { token: typedToken || String(saved.token || '').trim() }
+        const result = await inspectGit(url, ref, auth)
+        if (!result.ok) {
+          return failure(inspectKey(result.code, 'error.gitFailed'),
+            { detail: result.detail || result.message || '' })
+        }
+        return {
+          ok: true,
+          source: 'git',
+          type: 'obsidian',
+          spaces: [],
+          refs: result.refs || [],
+          branches: result.branches || [],
+          tags: result.tags || [],
+          defaultRef: result.defaultRef || '',
+          pages: 0,
+          bytes: 0,
+          unsorted: 0,
+        }
+      }
       const kind = type === 'jira' ? 'api' : ((body.source ?? source.source) === 'file' ? 'file' : 'api')
       if (kind === 'file') {
         const path = String(body.filePath ?? source.filePath ?? '').trim()
@@ -1517,6 +1810,24 @@ export function registerSettingsUi(ctx) {
       }
     },
     async spaces(source) {
+      if (source.type === 'obsidian') {
+        if (source.source === 'git') {
+          // A repository's folders are known only after a clone, which is the
+          // import itself; an empty list means "the whole vault".
+          return { ok: true, source: 'git', type: 'obsidian', spaces: [], pages: 0, bytes: 0 }
+        }
+        const result = await inspectVault(source.vaultPath)
+        if (!result.ok) return failure(inspectKey(result.code, 'error.vaultUnreadable'))
+        return {
+          ok: true,
+          source: 'folder',
+          type: 'obsidian',
+          spaces: (result.spaces || []).map(space => ({ key: space.key, name: space.name, pages: space.pages })),
+          notes: result.notes ?? 0,
+          pages: result.notes ?? 0,
+          bytes: result.bytes ?? 0,
+        }
+      }
       if (source.source === 'file') {
         const result = await inspectArchive(source.filePath)
         if (!result.ok) return failure(inspectKey(result.code))
@@ -1622,6 +1933,10 @@ export function registerSettingsUi(ctx) {
         const root = join(kbHome(), id)
         const created = normalizeSource({ ...blankSource(id, body.name || id), ...body, id, root }, id)
         created.root = root
+        if (created.type === 'obsidian' && created.source === 'git') {
+          const checked = validateGitUrl(created.gitUrl)
+          if (!checked.ok) return fail(res, GIT_URL_CODES[checked.code] || 'error.gitUrlInvalid')
+        }
         registry.sources.push(created)
         if (!registry.defaultId) registry.defaultId = id
         saveRegistry(registry)
@@ -1685,6 +2000,16 @@ export function registerSettingsUi(ctx) {
           if (jobOf(id).state === 'running') return fail(res, 'import.busy')
           const inside = baseInsideKb(source.root)
           if (!inside) return fail(res, 'error.baseOutside')
+          // Remove the files first: a locked base must leave the source in
+          // place, so a later create with the same name cannot inherit its
+          // manifest and articles.
+          try {
+            removeTree(inside)
+          } catch (error) {
+            return fail(res, 'error.deleteFailed', {
+              detail: String(error?.message ?? error).slice(0, 200),
+            })
+          }
           registry.sources = registry.sources.filter(entry => entry.id !== id)
           for (const [workspaceId, ids] of Object.entries(registry.workspaces)) {
             const left = ids.filter(entry => entry !== id)
@@ -1695,8 +2020,7 @@ export function registerSettingsUi(ctx) {
             registry.defaultId = registry.sources.length ? registry.sources[0].id : ''
           }
           saveRegistry(registry)
-          // A deleted source leaves nothing behind: no files, no credential.
-          try { rmSync(inside, { recursive: true, force: true }) } catch { /* locked file */ }
+          // The base and its files are already gone; only the credential is left.
           const credentials = ctx.get('credentials')
           if (credentials) {
             try { await credentials.deleteRecord(credentialKeyFor(id)) } catch { /* already gone */ }
@@ -1709,7 +2033,7 @@ export function registerSettingsUi(ctx) {
           const inside = baseInsideKb(source.root)
           if (!inside) return fail(res, 'error.baseOutside')
           try {
-            rmSync(inside, { recursive: true, force: true })
+            removeTree(inside)
           } catch (error) {
             return fail(res, 'error.clearFailed', { detail: String(error?.message ?? error).slice(0, 200) })
           }
@@ -1752,9 +2076,35 @@ export function registerSettingsUi(ctx) {
             && normalizeBaseUrl(body.baseUrl) !== normalizeBaseUrl(source.baseUrl)) {
             return fail(res, 'error.baseUrlLocked')
           }
+          // An Obsidian article records where it came from; repointing the folder
+          // or the repository would make the base claim a vault it never read.
+          if (source.type === 'obsidian' && locationLockedFor(source)) {
+            for (const field of ['vaultPath', 'gitUrl', 'gitRef', 'gitSubdir']) {
+              if (body[field] !== undefined
+                && String(body[field] ?? '') !== String(source[field] ?? '')) {
+                return fail(res, 'error.locationLocked')
+              }
+            }
+          }
+          if ((body.type ?? source.type) === 'obsidian'
+            && (body.source ?? source.source) === 'git'
+            && String(body.gitUrl ?? source.gitUrl ?? '').trim()) {
+            const checked = validateGitUrl(body.gitUrl ?? source.gitUrl)
+            if (!checked.ok) return fail(res, GIT_URL_CODES[checked.code] || 'error.gitUrlInvalid')
+          }
           const updated = normalizeSource({
             ...source,
             ...body,
+            // The page sends `schedule`; older clients sent the two day counts
+            // at the top level, and the legacy /config route still does.
+            schedule: body.schedule && typeof body.schedule === 'object'
+              ? body.schedule
+              : (body.incrementalDays !== undefined || body.fullDays !== undefined
+                ? {
+                  incrementalDays: body.incrementalDays ?? source.schedule?.incrementalDays,
+                  fullDays: body.fullDays ?? source.schedule?.fullDays,
+                }
+                : source.schedule),
             id,
             root: source.root,
           }, id)

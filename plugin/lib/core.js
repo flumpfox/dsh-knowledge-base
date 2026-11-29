@@ -1,5 +1,5 @@
 /**
- * Pure helpers for the Confluence knowledge base plugin.
+ * Pure helpers for the knowledge base plugin.
  *
  * Nothing in this module touches the filesystem, a child process, a socket, or
  * the browser: given the same input it returns the same output, so the tests can
@@ -148,18 +148,150 @@ export function dueMode(state, nowMs) {
   const schedule = state?.schedule ?? {}
   const incrementalDays = clampInt(schedule.incrementalDays, 1, 3650, 7)
   const fullDays = clampInt(schedule.fullDays, 1, 3650, 30)
-  const configured = state?.source === 'file' ? state?.filePath : state?.baseUrl
+  const local = state?.source === 'file' || state?.source === 'folder'
+  const configured = local
+    ? (state?.source === 'folder' ? state?.vaultPath : state?.filePath)
+    : (state?.source === 'git' ? state?.gitUrl : state?.baseUrl)
   if (!configured) return ''
   const since = (stamp) => {
     const parsed = Date.parse(String(stamp ?? ''))
     return Number.isNaN(parsed) ? Infinity : (nowMs - parsed) / DAY_MS
   }
-  if (state?.source === 'file') {
+  if (local) {
+    // Neither an export nor a vault folder has an incremental mode: a due run
+    // re-reads the whole source, and the diff decides what actually changed.
     return since(state.lastSuccess) >= incrementalDays ? 'full' : ''
   }
+  if (state?.source === 'git') return since(state.lastSuccess) >= incrementalDays ? 'full' : ''
   if (since(state.lastFull) >= fullDays) return 'full'
   if (since(state.lastSuccess) >= incrementalDays) return 'incremental'
   return ''
+}
+
+/**
+ * Validate a git repository address.
+ *
+ * The value is passed to `git` as an argument, so an address that starts with a
+ * dash would be read as an option; control characters would break the command
+ * line on Windows. Credentials in the URL are refused on purpose: they would be
+ * stored in a plain registry file and printed in logs, while the settings page
+ * has a token field backed by the credential store.
+ */
+export function validateGitUrl(raw) {
+  const value = String(raw ?? '').trim()
+  if (!value) return { ok: false, value: '', code: 'git.empty' }
+  if (value.startsWith('-') || /[\u0000-\u001f]/.test(value)) {
+    return { ok: false, value, code: 'git.invalid' }
+  }
+  // `ext::sh -c …` and `fd::3` are git transport helpers: git executes the
+  // command they name. A repository address is a URL, an scp-like address or a
+  // path, never a helper invocation.
+  if (/^[a-z][a-z0-9+.-]*::/i.test(value)) {
+    return { ok: false, value, code: 'git.invalid' }
+  }
+  const scheme = /^([a-z][a-z0-9+.-]*):\/\//i.exec(value)
+  if (scheme) {
+    const name = scheme[1].toLowerCase()
+    if (!['http', 'https', 'ssh', 'git', 'file'].includes(name)) {
+      return { ok: false, value, code: 'git.scheme' }
+    }
+    if (name !== 'file') {
+      let parsed
+      try {
+        parsed = new URL(value)
+      } catch {
+        return { ok: false, value, code: 'git.invalid' }
+      }
+      if (!parsed.hostname) return { ok: false, value, code: 'git.invalid' }
+      // A user name is normal for SSH; a password or token in an HTTP address
+      // would be stored in a plain registry file and printed in logs.
+      if ((name === 'http' || name === 'https') && (parsed.username || parsed.password)) {
+        return { ok: false, value, code: 'git.credentials' }
+      }
+    }
+    return { ok: true, value, code: '' }
+  }
+  // `user@host:path` (scp-like) or a local path, which dev and tests use.
+  return { ok: true, value, code: '' }
+}
+
+/** A `file://` address for an absolute path; spaces and Cyrillic are encoded. */
+function fileUrl(path) {
+  let text = String(path ?? '').replace(/\\/g, '/')
+  if (!text) return ''
+  if (!text.startsWith('/')) text = '/' + text
+  const parts = text.split('/').map((part, index) =>
+    // A Windows drive keeps its colon: `file:///C:/…` is the address a browser
+    // expects, `C%3A` is not.
+    (index === 1 && /^[A-Za-z]:$/.test(part) ? part : encodeURIComponent(part)))
+  return 'file://' + parts.join('/')
+}
+
+/** The browser address of a repository root, or the address as written. */
+function gitWebBase(url) {
+  let text = String(url ?? '').trim()
+  if (text.startsWith('git@')) {
+    const rest = text.slice(4)
+    const colon = rest.indexOf(':')
+    if (colon > 0) text = `https://${rest.slice(0, colon)}/${rest.slice(colon + 1)}`
+  } else if (text.startsWith('ssh://')) {
+    try {
+      const parsed = new URL(text)
+      text = `https://${parsed.hostname || ''}${parsed.pathname}`
+    } catch {
+      return text
+    }
+  }
+  return text.replace(/\.git$/, '').replace(/\/+$/, '')
+}
+
+/** A repository file address for the hosts whose URL layout is known. */
+function gitBlobUrl(base, ref, relPath) {
+  let parsed
+  try {
+    parsed = new URL(base)
+  } catch {
+    return base
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:' || !parsed.hostname) return base
+  const host = parsed.hostname.toLowerCase()
+  const refPart = encodeURIComponent(String(ref || 'HEAD')).replace(/%2F/gi, '/')
+  const pathPart = String(relPath || '').replace(/^\/+/, '').split('/')
+    .map(encodeURIComponent).join('/')
+  // Keep these rules identical to git_blob_url() in engine/kb.py: the engine
+  // stores source_url in frontmatter and the Host recomputes the same address
+  // for the `source=` line, so the two must agree on the host.
+  if (host === 'github.com' || host.endsWith('.github.com')) return `${base}/blob/${refPart}/${pathPart}`
+  if (host.includes('gitlab')) return `${base}/-/blob/${refPart}/${pathPart}`
+  if (host === 'bitbucket.org' || host.endsWith('.bitbucket.org')) {
+    return `${base}/src/${refPart}/${pathPart}`
+  }
+  if (host === 'codeberg.org' || host.endsWith('.codeberg.org') || host.includes('gitea')) {
+    return `${base}/src/branch/${refPart}/${pathPart}`
+  }
+  return base
+}
+
+/**
+ * The original address of one article, for the kind of source that holds it.
+ *
+ * Confluence and Jira keep a server URL; an Obsidian folder article lives in a
+ * file, and a repository article has a blob address on the host when the host's
+ * layout is known (GitHub, GitLab, Bitbucket, Gitea/Codeberg).
+ */
+export function sourceArticleUrl(source, id) {
+  const type = source?.type || 'confluence'
+  if (type !== 'obsidian') return pageUrl(source?.baseUrl, id, type)
+  const rel = String(id || '').replace(/\\/g, '/').replace(/^\/+/, '')
+  if (!rel) return ''
+  if (source?.source === 'git') {
+    const base = gitWebBase(source.gitUrl)
+    if (!base) return ''
+    const path = [source.gitSubdir, `${rel}.md`].filter(Boolean).join('/')
+    return gitBlobUrl(base, source.gitRef || 'HEAD', path)
+  }
+  if (!source?.vaultPath) return ''
+  return fileUrl(`${source.vaultPath}/${rel}.md`)
 }
 
 /** Replace `{name}` placeholders with parameter values; unknown names stay as written. */

@@ -1,6 +1,6 @@
 # Knowledge base
 
-Builds local knowledge bases for the agent from external knowledge sources and gives it four tools over them. Several sources can be configured, each with its own base. Confluence Server / Data Center — over its REST API or from an HTML export zip on disk — is supported now, and so is Jira Server / Data Center over REST API 2 and a JQL query; Obsidian and other sources are planned. The corpus (markdown articles plus `kb.sqlite`) is produced by `kb.py`; the plugin reads it and drives imports. Both systems produce articles of one shape: a single writer lays down the file, the manifest and the index for either, so the agent's tools never learn the kind of source.
+Builds local knowledge bases for the agent from external knowledge sources and gives it four tools over them. Several sources can be configured, each with its own base. Confluence Server / Data Center — over its REST API or from an HTML export zip on disk — is supported, and so are Jira Server / Data Center over REST API 2 and a JQL query, and an Obsidian vault as a local folder or a git repository. The corpus (markdown articles plus `kb.sqlite`) is produced by `kb.py`; the plugin reads it and drives imports. Every source produces articles of one shape: a single writer lays down the file, the manifest and the index for all of them, so the agent's tools never learn the kind of source.
 
 ## What the agent gets
 
@@ -19,17 +19,18 @@ app against the session workspace, and the base lives outside it, so the side pa
 "file not found"; the absolute path opens the article there, and the tool descriptions and the
 skill tell the agent to cite it verbatim as a markdown link. Both also print `source=` — the
 address of the original: for Confluence the base URL plus the page id, for Jira the base URL plus
-the issue key (`/browse/<KEY>`) (a file source has none). DSH opens chat links where its own
+the issue key (`/browse/<KEY>`), and for an Obsidian note a `file://` address or the repository's
+blob address. DSH opens chat links where its own
 setting says — Settings → General → “Open chat links in”: the in-app sidebar or the default
 browser — so the primary source is one click away in whichever place the reader prefers.
 
 ## Settings → Knowledge base
 
-The section sits after Plugins. The **source kind** comes first — Confluence or Jira: one base holds
-the articles of one system, because a page id and an issue key share one index, one file-name
-pattern and one tombstone rule. The kind is frozen as soon as the source has completed an import;
-"Clear base" lifts that, exactly as it lifts the frozen base URL — except for a base restored from an
-archive, whose kind and URL stay frozen for good.
+The section sits after Plugins. The **source kind** comes first — Confluence, Jira or Obsidian: one
+base holds the articles of one system, because a page id, an issue key and a note path share one
+index, one file-name pattern and one tombstone rule. The kind is frozen as soon as the source has
+completed an import; "Clear base" lifts that, exactly as it lifts the frozen base URL — except for a
+base restored from an archive, whose kind and origin stay frozen for good.
 
 For Confluence a source is one of two kinds:
 
@@ -77,13 +78,44 @@ run's result. The issue key is the article id, the project is the space, and `so
 `<base URL>/browse/<KEY>`. An issue without a description still lands: its key, status and comments
 are knowledge.
 
-The space list (for Jira: the project list) has a filter over key and name, "select all filtered",
-"clear selection", a selected/total counter, and the selection is saved. "All spaces, including new
-ones" imports the whole server; the list stays usable and the note explains that it no longer
-limits the run. The list belongs to the source, not to the page: switching sources clears it and
-loads it again from that source's own server with that source's own credentials, so space keys from
-one wiki never reach another. Changing the kind or the server address clears both the list and the
-selection.
+An **Obsidian** source comes in two transports:
+
+- **Local folder** — the folder Obsidian opens as a vault. "Check folder" inspects it through
+  `kb.py inspect --vault`: the folder must exist and contain at least one `*.md` note; the page shows
+  the note count and the top-level folders. "Browse…" opens the system folder chooser.
+- **Git repository** — an HTTP(S) or SSH address, an optional branch or tag (empty means the default
+  branch) and an optional subfolder when the vault is not at the repository root. "Check repository"
+  runs `git ls-remote` and lists branches and tags; a missing branch, a missing `git` and a refusal by
+  the remote are separate errors. A private repository takes either a token or a login
+  and password pair (an app password / personal access token works as the password), stored in the
+  DSH credential store like a Confluence secret; it reaches `git` through the environment and never
+  appears in the address, the process list or an error message. The pair wins when both are saved.
+  “Save credentials” stores only the secret and does not save the source: a vault path, repository
+  address, branch or subfolder you typed is kept by “Save settings” or by starting an import.
+  An SSH address uses the machine's own SSH key instead. Plain HTTP is accepted for an internal
+  server but sends those credentials unencrypted, and the page warns about it. The repository is not re-cloned on
+  every run: the base keeps a shallow mirror in `raw/git` and fetches the same ref, so a force-push
+  is picked up and removed files disappear.
+
+A note becomes an article: the **vault-relative path without `.md`** is the id, a **top-level folder**
+is the space, and notes at the vault root belong to a space named after the vault. A frontmatter
+`title` wins over the first heading, which wins over the file name; `updated` (or `modified`/`date`)
+becomes `source_updated`, and `tags` become the article's tags. A first heading that repeats the title
+is not duplicated. `[[wikilinks]]`, `[[note|alias]]`, `[[note#heading]]`, `![[file.png]]` and
+relative markdown links are resolved to articles of the same run, embedded files are copied into
+`attachments/<article token>/`, and links inside fenced blocks and inline code are left alone. A link
+to a note outside the selected folders, a missing note or an ambiguous same-name note stays exactly as
+written — the import never invents a destination. `.obsidian`, `.trash`, `.git`, `.stfolder` and
+dot-entries are not articles; a note larger than 8 MB is reported and skipped.
+
+The space list (for Jira: the project list; for an Obsidian folder: its top-level folders) has a
+filter over key and name, "select all filtered", "clear selection", a selected/total counter, and the
+selection is saved. "All spaces, including new ones" imports the whole server or vault; the list stays
+usable and the note explains that it no longer limits the run. The list belongs to the source, not to
+the page: switching sources clears it and loads it again from that source's own server or folder, so
+space keys from one wiki never reach another. Changing the kind or the server address clears both the
+list and the selection. A git repository is imported whole: its folders are known only after a clone,
+which is the import itself; use the optional subfolder field to narrow it.
 
 The schedule stores two intervals: an incremental pass (only pages and issues changed since the
 last success) and a full pass (which also notices deletions). For Jira the incremental pass is the
@@ -91,7 +123,9 @@ same JQL plus `updated >= <last success date>`: it reads only the issues that ch
 tombstones nothing. The Host runs them on its own hourly
 timer **while the DSH app is running**: no conversation has to be open, but a closed app imports
 nothing. With a file source every run re-imports the same path, which suits an export another tool
-drops there.
+drops there. An Obsidian folder or repository works the same way: one interval, a whole-source pass,
+and the diff decides what actually changed. The schedule control labels it "Import every, days" and
+does not show the incremental/full pair, which has no meaning for a source that is always read whole.
 
 ## Moving a base between machines
 
@@ -102,21 +136,24 @@ Three actions work on the base itself, below the source settings:
   existing file is not replaced silently: the page asks with “Replace” and “Cancel”, and only
   “Replace” allows the overwrite — the pack writes a temporary file and renames it, so a failed run
   leaves the old archive untouched. Packing runs in the background: the page shows bytes done of
-  total, a bar and a percentage, and “Cancel packing” stops the run and removes the partial file.
+  total, a bar and a percentage, and “Cancel packing” stops the run, removes the partial temporary
+  file and keeps the previous archive in place. A pack that finishes just as the stop arrives is
+  reported as done, not cancelled.
   When it finishes the page reports the full path, the article count and the size, and
   “Open folder” reveals that file in the system file manager (Explorer with the archive selected on
   Windows, Finder on macOS, the containing folder on Linux). Only the finished export's own path is
   revealed — the route takes no path from the page — and a file moved away since the run is
   reported instead of opening something else. The archive
   carries the whole corpus — articles, `MANIFEST.jsonl`, `kb.sqlite`, attachments — plus
-  `knowledge-base.json` with the source name, kind, **base URL**, spaces, schedule and locale. It
+  `knowledge-base.json` with the source name, kind, origin (base URL, vault folder or repository),
+  spaces, schedule and locale. It
   never contains credentials: they live in the DSH credential store, not in the base. `raw/` (the
   extracted export used as import input) and the v1 `connection.json` are left out; both are
   recreated when needed.
 - **Import base** restores such an archive as a new source (`kb.py unpack`), with a fresh id and
-  its own directory. Nothing is fetched from Confluence, so it works on a machine that cannot
-  reach the server; the credentials still have to be entered there. A later import from the same
-  base URL works normally — the engine diffs against the restored manifest, so it continues from
+  its own directory. Nothing is fetched from the source, so it works on a machine that
+  cannot reach the server; the credentials still have to be entered there. A later import from the
+  same origin works normally — the engine diffs against the restored manifest, so it continues from
   the state the other machine left.
 - **Delete the base files** removes the articles, index and attachments of one source while
   keeping its settings and credentials; the base URL unlocks. Deleting a source removes both the
@@ -128,6 +165,7 @@ front matter, so pointing the source elsewhere would make the local corpus claim
 never hosted it. The field is read-only with a hint; the server refuses a changed URL with
 `error.baseUrlLocked`. To connect to another server, clear the base or create a new source. A
 source restored from an archive is frozen permanently, because its URL is part of the archive.
+An Obsidian folder or repository follows the same rule with `error.locationLocked`.
 
 ## Progress and stopping
 
@@ -135,10 +173,10 @@ source restored from an archive is frozen permanently, because its URL is part o
 `PROGRESS <done>/<total> <space>` on stderr, one line per page; the
 Host parses those lines and serves them from `GET /x-knowledge-base/sources/<id>/job` (the legacy `GET …/job` answers for the default source). The page shows pages
 done of total, the space being processed, the elapsed time, and a progress bar. "Stop" asks the
-engine to stop; the run ends in the `cancelled` state rather than being reported as a failure. Only a
-Jira run stops at a page boundary and keeps what it wrote (see "Stages of a long run"): a Confluence
-fetch or a file import is ended by the process signal, immediately, and what it had written stays but
-its manifest is not written.
+engine to stop; the run ends in the `cancelled` state rather than being reported as a failure. A
+Jira or Obsidian run stops at a page boundary and keeps what it wrote (see "Stages of a long run"): a
+Confluence fetch or a file import is ended by the process signal, immediately, and what it had
+written stays but its manifest is not written.
 
 The denominator comes from the `totalSize` of the CQL page search. Confluence Server omits that
 field on the plain content listing, so a full import counted through `/rest/api/content` alone
@@ -153,15 +191,17 @@ one of them at a time, so a number alone is not enough — the page prints the s
 announces as `PHASE listing|writing|indexing`: "Listing", "Writing articles", "Building the index".
 Without it, a bar that reached 100% and then sat for an hour reads as a hung import, while the
 engine is busy downloading attachments and writing files. A Jira run counts both halves; a Confluence
-run counts the download, and while its writer works the bar stands still and only the stage label
-changes.
+import and an Obsidian vault count the reading half, and while the writer works the bar stands still
+and only the stage label changes.
 
 Jira lists issues into an intermediate file and writes articles as it goes, so articles appear in
-the base during the run instead of after the last network call. "Stop" writes `<base>/.cancel` — a
-file, not a signal: Windows has no signal a handler can catch, because `kill` there is
-TerminateProcess, and on POSIX a signal can land before the handler is installed and leave the run
-looking like a crash. A Jira engine checks the marker at issue boundaries, finishes the current page,
-writes the manifest, `INDEX.md` and the index for what is done, removes the marker and exits 3 — the
+the base during the run instead of after the last network call. An Obsidian run reads the notes,
+then writes them one by one; the stop marker is checked between notes while reading and between
+pages while writing. "Stop" writes `<base>/.cancel` — a file, not a signal: Windows has no signal a
+handler can catch, because `kill` there is TerminateProcess, and on POSIX a signal can land before
+the handler is installed and leave the run looking like a crash. A Jira engine checks the marker at
+issue boundaries, an Obsidian engine at note and page boundaries; both finish the current page,
+write the manifest, `INDEX.md` and the index for what is done, remove the marker and exit 3 — the
 next run continues from there, and an attachment the base already holds at the same size is not
 downloaded again. A second press kills the process at once: on Windows that means no manifest at all,
 on POSIX the handler still runs the final write.
@@ -211,10 +251,12 @@ default source and keeps its base directory, so articles, manifest and index sta
 
 - One knowledge base directory per source (`~/.dsh/kb/<id>`; `$KB_HOME` picks the default base
   for the engine), each containing `kb.sqlite` and the article
-  files. Create one with `kb.py import --zip …`, `kb.py fetch --url …` or
-  `kb.py fetch --kind jira --url … --jql …`; the page can also do it.
+  files. Create one with `kb.py import --zip …`, `kb.py fetch --url …`,
+  `kb.py fetch --kind jira --url … --jql …`, `kb.py import --kind obsidian --vault …` or
+  `kb.py fetch --kind obsidian --url <git address>`; the page can also do it.
 - Python on the machine (the DSH bundled runtime is used when present) and the `kb.py` engine
   from this package's repository, or the installed `knowledge-base` skill.
+- `git` on `PATH` only for an Obsidian repository source; a local vault folder needs nothing extra.
 - Node's built-in `node:sqlite` with FTS5, which this DSH build provides.
 
 ## Limitations, stated plainly
@@ -222,8 +264,8 @@ default source and keeps its base directory, so articles, manifest and index sta
 - Attachment titles are not always valid file names: `image 21:0:24.png` is legal in Confluence and refused by Windows. Every path component is made portable (forbidden characters become `_`, trailing dots go, reserved device names get a prefix) both when an archive is extracted and when an article links to the attachment, so the link and the file on disk keep the same spelling. Two different titles that sanitize to the same name inside one page would collide.
 - The plugin needs the host's tool builder (`@deepseek-ai/dsh-tools`). A bundle linked from a checkout loads it from the running application; if neither copy is reachable, the settings page still opens and the `kb_*` tools stay off, with the reason in the Host log.
 - Credentials live in the DSH credential store as one record per source, keyed `knowledge-base-tools/<id>`. The store accepts only `<scope>/<id>`; a malformed key makes the application fail to load its credentials file at startup. An earlier version wrote three-segment keys (`confluence-kb/<id>/basic`) and could crash the app; if that happened, remove the `confluence-kb/…` records from `~/.dsh/.credentials.yaml` and save the credentials again. A source id that is not a valid key segment (for example one starting with a digit) gets a stable hash slot `s-<16 hex>`.
-- Nothing here reaches the source live. A page or issue changed after the last import is invisible
-  until the next import, and `kb_status` reports a stale index instead of repairing it.
+- Nothing here reaches the source live. A page, issue or note changed after the last import is
+  invisible until the next import, and `kb_status` reports a stale index instead of repairing it.
 - An incremental pass sees part of the source and therefore never marks articles gone; a full pass,
   or an import whose query no longer matches an article, moves it to `deprecated` with a note.
 - The reverse holds too: a page found in the source again leaves the tombstone — the status becomes
@@ -235,6 +277,20 @@ default source and keeps its base directory, so articles, manifest and index sta
   zeros.
 - Search is lexical (FTS5 prefix matching), not semantic: synonyms need a second query.
 - Attachments are files on disk, not indexed text; `kb_read` returns the article body only.
+- An Obsidian source is read whole on every run: a folder from disk, a repository from its shallow
+  mirror. The first import downloads depth 1 of one branch; later runs fetch the same ref. A huge
+  history is never downloaded, but a repository with a very large working tree is still read fully.
+- Obsidian-specific features without a markdown meaning (Dataview, Templater, block references) are
+  preserved as text; a `[[link]]` that does not resolve to a note in the same run stays as written.
+- The location of an Obsidian source is frozen once the base holds articles, and permanently for an
+  imported base. To import another vault, create another source.
+- A vault folder and an export file must be absolute paths; the page refuses a relative one, which
+  would otherwise resolve against the DSH application directory.
+- Renaming or moving a note changes its id (the vault-relative path): the old article is tombstoned
+  and hand-maintained frontmatter (`owner`, `notes`, `review_after`, `pin`) is not carried to the new
+  article. Rename before the first import, or move the article's frontmatter by hand afterwards.
+- A note larger than 8 MB is reported in the skipped list and not written: a file that size is not a
+  note, and the article would not be readable.
 - A Jira issue is one article: fields, description and comments as they read at import time. An
   issue without a description still lands, because its key, status and comments are knowledge.
 - A cancelled import leaves whatever pages it already wrote; it is not rolled back.
@@ -244,10 +300,11 @@ default source and keeps its base directory, so articles, manifest and index sta
   articles) and always on the way out, including a crash; when there is no manifest at all (the
   process was killed), the rows are recovered from the articles' frontmatter, so the next import
   sees them as `unchanged` instead of new.
-- Stopping a Jira run is a marker file the engine checks between issues; stopping a Confluence run
-  is one signal to the engine, and the plugin does not wait to confirm the process died. A second
-  press always means the signal.
-- Imports run one at a time per Host; a second request is refused while one is running.
+- Stopping a Jira or Obsidian run is a marker file the engine checks between pages; stopping a
+  Confluence run is one signal to the engine, and the plugin does not wait to confirm the process
+  died. A second press always means the signal.
+- Imports run one at a time per source; a second request for the same source is refused while it
+  runs, and another source can import in parallel.
 - The space list is a flat, scrollable list: no virtualisation, and the page keeps it in memory.
 - A page id lives in one file. An import removes a stale twin carrying the same id (reported as
   `duplicates` in the run summary), and the index keeps one row per id and warns about leftovers

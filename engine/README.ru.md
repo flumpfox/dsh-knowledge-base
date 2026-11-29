@@ -2,8 +2,8 @@
 
 Английский оригинал: [README.md](README.md).
 
-Confluence (HTML-экспорт или REST API) и Jira (REST API 2 с JQL) → база знаний в markdown, с
-провенансом. Это CLI-половина: плагин DSH
+Confluence (HTML-экспорт или REST API), Jira (REST API 2 с JQL) и хранилище Obsidian (локальная
+папка или git-репозиторий) → база знаний в markdown, с провенансом. Это CLI-половина: плагин DSH
 (`../plugin`) управляет ею, скилл (`../skill`) оборачивает её для `~/.dsh/skills`, и обе
 работают с одной и той же раскладкой корпуса.
 
@@ -13,11 +13,13 @@ Confluence (HTML-экспорт или REST API) и Jira (REST API 2 с JQL) →
 ```
 engine/
   kb.py                  CLI (только стандартная библиотека, без зависимостей)
-  tests/run_tests.py     30 сквозных кейсов
+  tests/run_tests.py     сквозные кейсы всех трёх источников
   tests/make_fixture.py  синтетические экспорты (в т.ч. вложение с ':' и дубликаты id)
   tests/mock_confluence.py  мок REST Confluence 8.x (Bearer/Basic, пагинация, CQL, задержка)
   tests/mock_jira.py     мок REST API 2 Jira (подмножество JQL, пагинация, renderedFields,
                          обрезанная загрузка)
+  tests/mock_git_http.py аутентифицированный smart-HTTP git-сервер (Basic, токен) поверх
+                         `git http-backend`
 ```
 
 ## Команды
@@ -25,10 +27,14 @@ engine/
 ```
 kb.py [--version]
 kb.py [--kb DIR] import  --zip FILE [--base-url URL] [--spaces KEYS] [--progress] [--dry-run]
-kb.py [--kb DIR] inspect --zip FILE [--json]
-kb.py [--kb DIR] fetch   --url URL (--token T | --user U --password P) [--kind confluence|jira]
+kb.py [--kb DIR] import  --kind obsidian --vault DIR [--spaces FOLDERS] [--progress]
+                         [--cancel-file FILE] [--dry-run]
+kb.py [--kb DIR] inspect (--zip FILE | --vault DIR | --git URL [--ref REF]
+                         [--token T | --user U --password P]) [--json]
+kb.py [--kb DIR] fetch   --url URL (--token T | --user U --password P) [--kind confluence|jira|obsidian]
                          [--jql JQL] [--spaces KEYS] [--space-type global|personal|all]
                          [--since YYYY-MM-DD] [--no-attachments] [--save-zip FILE] [--list-spaces]
+                         [--ref REF] [--path SUBDIR]
                          [--progress] [--cancel-file FILE] [--insecure] [--dry-run]
 kb.py [--kb DIR] index | search "terms" [-n N] [--space S] [--status S] | get ID
                  | audit [--months N] [--json] | stats
@@ -61,6 +67,20 @@ kb.py [--kb DIR] index | search "terms" [-n N] [--space S] [--status S] | get ID
   `created >= "1970-01-01"`, потому что парсер периодов Jira не принимает пятизначные периоды.
   Пустой полный запрос — ошибка (он пометил бы базу удалённой), пустое окно `--since` — успех с
   нулями. Креды берутся из `JIRA_TOKEN` / `JIRA_PASSWORD` (или из имён `CONFLUENCE_*`).
+- **`--kind obsidian --vault DIR`** читает папку markdown-заметок: путь относительно корня без `.md`
+  — id, папка верхнего уровня — пространство, `title`/`updated`/`tags` из frontmatter учитываются,
+  `[[вики-ссылки]]` и относительные markdown-ссылки разрешаются в статьи этого же запуска, а
+  встроенные файлы копируются в `attachments/<токен>/`. `.obsidian`, `.trash`, `.git` и скрытые
+  элементы пропускаются. Цель ссылки вне запуска остаётся как написана.
+- **`--kind obsidian --url GIT_URL`** клонирует (глубина 1, одна ветка) или обновляет поверхностное
+  зеркало в `raw/git`, а затем читает его как папку. `--ref` выбирает ветку или тег, `--path` —
+  подпапку. `git` нужен только здесь; приватный HTTP(S)-репозиторий берёт `OBSIDIAN_GIT_TOKEN` (или
+  `--token`) либо `OBSIDIAN_GIT_USER` / `OBSIDIAN_GIT_PASSWORD` (или `--user` / `--password`), и
+  секрет доходит до git через окружение, а не через argv или URL.
+- **`inspect --vault DIR`** сообщает заметки и папки верхнего уровня; **`inspect --git URL [--ref]`**
+  запускает `git ls-remote` и сообщает ветки и теги. Коды: `vault-missing`, `vault-not-dir`,
+  `vault-no-notes`, `vault-unreadable`, `git-missing`, `git-auth`, `git-not-found`, `git-network`,
+  `git-ref-missing`, `git-failed`.
 - **`--progress`** (для import и fetch) печатает в stderr строки `PROGRESS <done>/<total> <space>`,
   по одной на страницу; `total` — это число страниц в архиве или сумма `totalSize` CQL-поиска
   страниц. Confluence Server не отдаёт `totalSize` в обычном листинге `/rest/api/content`,
@@ -70,7 +90,9 @@ kb.py [--kb DIR] index | search "terms" [-n N] [--space S] [--status S] | get ID
 
 - **`pack`** пишет переносимый архив одной базы: статьи, `MANIFEST.jsonl`, `kb.sqlite`,
   вложения и `knowledge-base.json` с `"format": "dsh-knowledge-base-base"` и публичными
-  метаданными источника из `--meta` (имя, базовый URL, пространства; никогда — креды).
+  метаданными источника из `--meta` (имя, тип, способ входа, базовый URL или путь хранилища,
+  адрес/ветка/подпапка репозитория, JQL, пространства, расписание, язык и даты последних
+  запусков; никогда — учётные данные).
   `raw/` и старый `connection.json` в архив не попадают. `--progress` печатает в stderr
   строки `PACK <done>/<total>` в байтах.
 - **`unpack`** проверяет и восстанавливает такой архив; `--check` проверяет, ничего не записывая.
@@ -84,18 +106,22 @@ kb.py [--kb DIR] index | search "terms" [-n N] [--space S] [--status S] | get ID
   INDEX.md                     сгенерированное оглавление по пространствам
   MANIFEST.jsonl               строка на страницу: id, hash, даты, сигналы
   kb.sqlite                    индекс FTS5 (производный: можно удалять, пересобирается)
-  <space>/<title-slug>--<id>.md
-  attachments/<pageId>/...      у задачи Jira вложение лежит в attachments/<ключ>/
+  <space>/<title-slug>--<id>.md    заметка Obsidian лежит под хешем:
+                                  <space>/<title-slug>--<sha1(путь)[:10]>.md
+  attachments/<pageId>/...      у задачи Jira вложение лежит в attachments/<ключ>/,
+                                у заметки Obsidian — в attachments/<токен заметки>/
   raw/api-<stamp>.zip          загрузка Confluence хранит экспорт, из которого импортировала
   raw/<stamp>-<ziphash>/       распакованный экспорт, из которого пришёл импорт
   raw/jira-<stamp>-<pid>.jsonl список задач Jira, пока идёт запуск; удаляется по завершении
+  raw/git/                     поверхностное зеркало git-источника Obsidian, живёт между запусками
   .cancel                      запрос остановки: пишет host, удаляет движок
 ```
 
 Frontmatter статьи:
 
 ```yaml
-id: 101                     # id страницы Confluence или ключ задачи Jira (стабилен при переименованиях)
+id: 101                     # id страницы Confluence, ключ задачи Jira или путь заметки
+                            # Obsidian (стабилен при переименованиях)
 title: Настройка Patroni в двух ЦОД
 space: DBA
 source_url: https://confluence.../pages/viewpage.action?pageId=101
@@ -144,11 +170,14 @@ review_after: 2025-09-10    # дата источника + 6 месяцев, а
 python engine\tests\run_tests.py
 ```
 
-30 кейсов на синтетических экспортах и двух моках: разбор, удаление шума, макросы, таблицы,
-идемпотентный повторный импорт, выживание рукописных пометок, изменённые и исчезнувшие страницы,
-поиск, аудит, старый экспорт без метаданных `ajs-*`, windows-1251, мок Confluence (Bearer и Basic,
-пагинация, CQL, вложения), мок Jira (проекты, JQL, инкрементальный проход, отказ по запросу,
-обрезанная загрузка, `--no-attachments`, `--dry-run`, пагинация), `--progress` и `PHASE` на обоих
-путях, `inspect` и его коды ошибок, сужение `--spaces`, переносимые имена файлов, дубликаты `id`,
-переименование с сохранением frontmatter, отменённый поток, возвращённую из tombstone статью,
-ожидающий запрос остановки и совпадение копии движка в скилле с этим файлом.
+26 кейсов на синтетических экспортах и трёх моках (Confluence, Jira и git-HTTP): разбор, удаление
+шума, макросы, таблицы, идемпотентный повторный импорт, выживание рукописных пометок, изменённые
+и исчезнувшие страницы, поиск, аудит, старый экспорт без метаданных `ajs-*`, windows-1251, мок
+Confluence (Bearer и Basic, пагинация, CQL, вложения), мок Jira (проекты, JQL, инкрементальный
+проход, отказ по запросу, обрезанная загрузка, `--no-attachments`, `--dry-run`, пагинация),
+хранилище Obsidian папкой и git-репозиторием, импорт подпапки, хранилище по HTTP с логином/паролем
+и с токеном, анонимный клон с `git-auth`, `inspect --vault`/`--git` и его коды, маркер остановки
+Obsidian, `--progress` и `PHASE` на обоих путях, `inspect` и его коды ошибок, сужение `--spaces`,
+переносимые имена файлов, дубликаты `id`, переименование с сохранением frontmatter, отменённый
+поток, возвращённую из tombstone статью, ожидающий запрос остановки и совпадение копии движка в
+скилле с этим файлом.

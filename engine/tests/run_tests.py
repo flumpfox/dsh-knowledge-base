@@ -6,11 +6,13 @@ Each case rebuilds a temporary KB from scratch, so it never touches a real one.
 """
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import urllib.request
@@ -23,6 +25,8 @@ KB_PY = ROOT / "kb.py"
 PY = sys.executable
 sys.path.insert(0, str(HERE))
 import make_fixture  # noqa: E402
+sys.path.insert(0, str(ROOT))
+import kb as engine  # noqa: E402
 
 WORK = HERE / "_work"
 failures = []
@@ -41,9 +45,10 @@ def check(name, cond, detail=""):
         failures.append(name)
 
 
-def run(*args, kb=WORK / "kb"):
+def run(*args, kb=WORK / "kb", env=None):
     cmd = [PY, str(KB_PY), "--kb", str(kb), *args]
-    return subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8")
+    return subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
+                          env={**os.environ, **env} if env else None)
 
 
 def manifest(kb=WORK / "kb"):
@@ -64,7 +69,17 @@ def article(kb, pid):
 
 def reset():
     if WORK.exists():
-        shutil.rmtree(WORK)
+        # Git marks its object files read-only, and an interrupted run can leave a
+        # shallow mirror behind; a plain rmtree then fails on Windows.
+        def force(func, path, _exc):
+            try:
+                # Keep the existing mode: a directory needs its execute bit.
+                os.chmod(path, os.stat(path).st_mode | stat.S_IWUSR | stat.S_IREAD)
+                func(path)
+            except OSError:
+                pass
+
+        shutil.rmtree(WORK, onerror=force)
     WORK.mkdir(parents=True)
 
 
@@ -782,6 +797,220 @@ def main():
           r.stderr[-300:])
     check("the run removes the stop request it obeyed", not marker.exists(), str(marker))
     check("and reports zeros rather than an import", "added      0" in r.stdout, r.stdout)
+
+    print("case 23: an Obsidian folder becomes articles")
+    vault = WORK / "vault"
+    (vault / "Notes").mkdir(parents=True)
+    (vault / ".obsidian").mkdir()
+    (vault / ".obsidian" / "app.json").write_text("{}", encoding="utf-8")
+    (vault / "Notes" / "Alpha.md").write_text(
+        "---\n"
+        "title: Alpha note\n"
+        "updated: 2026-10-05\n"
+        "tags:\n"
+        "  - patroni\n"
+        "  - etcd\n"
+        "---\n"
+        "# Alpha note\n\n"
+        "See [[Beta]] and [[Notes/Gamma|the gamma note]].\n\n"
+        "![[diagram.png]]\n\n"
+        "[plain](../Beta.md) and `[[code-is-not-a-link]]` stay.\n\n"
+        "```\n[[also-not-a-link]]\n```\n",
+        encoding="utf-8")
+    (vault / "Beta.md").write_text("# Beta\n\nBack to [[Alpha]].\n", encoding="utf-8")
+    (vault / "Notes" / "Gamma.md").write_text("# Gamma\n\nNothing.\n", encoding="utf-8")
+    (vault / "Notes" / "diagram.png").write_bytes(b"PNG")
+
+    kb_vault = WORK / "kb-vault"
+    r = run("import", "--kind", "obsidian", "--vault", str(vault), "--progress", kb=kb_vault)
+    check("an Obsidian folder imports", r.returncode == 0 and "added      3" in r.stdout, r.stderr[-400:])
+    vin = manifest(kb_vault)
+    check("the vault-relative path is the id", "Notes/Alpha" in vin and "Beta" in vin, str(list(vin)))
+    alpha_row = vin["Notes/Alpha"]
+    alpha_md = (kb_vault / alpha_row["path"]).read_text(encoding="utf-8")
+    check("the frontmatter title wins", "title: Alpha note" in alpha_md, alpha_md[:300])
+    check("the frontmatter date is the source date", "source_updated: 2026-10-05" in alpha_md, alpha_md[:300])
+    check("block-list tags survive", 'tags: ["patroni", "etcd"]' in alpha_md, alpha_md[:400])
+    check("a repeated H1 is not duplicated in the body", "\n# Alpha note" not in alpha_md.split("---", 2)[2])
+    check("a wikilink resolves to the article",
+          vin["Beta"]["path"].rsplit("/", 1)[-1] in alpha_md, alpha_md)
+    check("a wikilink alias is the label", "[the gamma note](" in alpha_md, alpha_md)
+    check("a relative markdown link resolves too", alpha_md.count("beta--") >= 2, alpha_md)
+    copied = list((kb_vault / "attachments").rglob("diagram.png"))
+    check("an embedded file is copied into the base", len(copied) == 1, str(copied))
+    check("the embed links to the copy", "../attachments/" in alpha_md, alpha_md)
+    check("inline code is not rewritten", "`[[code-is-not-a-link]]`" in alpha_md, alpha_md)
+    check("a fenced block is not rewritten", "[[also-not-a-link]]" in alpha_md, alpha_md)
+    check("the Obsidian settings folder is not a note", ".obsidian" not in vin, str(list(vin)))
+    check("the vault folder is a space", vin["Beta"]["space"] == "vault", vin["Beta"]["space"])
+    check("the top folder is a space", vin["Notes/Alpha"]["space"] == "Notes", vin["Notes/Alpha"]["space"])
+
+    r = run("inspect", "--vault", str(vault), "--json")
+    info = json.loads(r.stdout.strip().splitlines()[-1])
+    check("inspect counts the notes without a base",
+          info.get("ok") and info.get("notes") == 3, r.stdout[-300:])
+    check("inspect names the folders", {row["key"] for row in info.get("spaces", [])} == {"Notes", "vault"},
+          str(info.get("spaces")))
+
+    r = run("import", "--kind", "obsidian", "--vault", str(vault), kb=kb_vault)
+    check("a vault reimport changes nothing", "unchanged  3" in r.stdout, r.stdout)
+    alpha_path = kb_vault / alpha_row["path"]
+    text = alpha_path.read_text(encoding="utf-8").replace("status: current", "status: legacy")
+    alpha_path.write_text(text, encoding="utf-8")
+    r = run("import", "--kind", "obsidian", "--vault", str(vault), kb=kb_vault)
+    check("a hand-edited status survives an unchanged reimport",
+          "status: legacy" in alpha_path.read_text(encoding="utf-8"), r.stdout)
+
+    (vault / "Notes" / "Alpha.md").write_text(
+        (vault / "Notes" / "Alpha.md").read_text(encoding="utf-8") + "\nNew paragraph.\n",
+        encoding="utf-8")
+    r = run("import", "--kind", "obsidian", "--vault", str(vault), kb=kb_vault)
+    changed = alpha_path.read_text(encoding="utf-8")
+    check("a changed note is rewritten", "changed    1" in r.stdout and "New paragraph." in changed, r.stdout)
+    check("the hand-edited status survives the change", "status: legacy" in changed, changed[:400])
+
+    kb_notes = WORK / "kb-vault-notes"
+    r = run("import", "--kind", "obsidian", "--vault", str(vault), "--spaces", "Notes", kb=kb_notes)
+    check("a folder filter narrows the run", "added      2" in r.stdout and "filtered   1" in r.stdout, r.stdout)
+    check("the filtered-out note is not written", "Beta" not in manifest(kb_notes), str(list(manifest(kb_notes))))
+
+    kb_dry = WORK / "kb-vault-dry"
+    r = run("import", "--kind", "obsidian", "--vault", str(vault), "--dry-run", kb=kb_dry)
+    check("an Obsidian dry run writes no articles", not list(kb_dry.rglob("*.md")),
+          str(list(kb_dry.rglob("*")))[:300])
+    check("an Obsidian dry run copies no attachments", not (kb_dry / "attachments").exists(),
+          str(list(kb_dry.rglob("*")))[:300])
+
+    (vault / "Notes" / "Gamma.md").unlink()
+    r = run("import", "--kind", "obsidian", "--vault", str(vault), kb=kb_vault)
+    gamma = manifest(kb_vault).get("Notes/Gamma", {})
+    check("a note gone from the vault is tombstoned", "deprecated 1" in r.stdout, r.stdout)
+    check("the tombstoned article stays", gamma.get("status") == "deprecated"
+          and (kb_vault / gamma["path"]).exists(), str(gamma))
+
+    print("case 24: an Obsidian vault in a git repository")
+    git_bin = shutil.which("git")
+    if not git_bin:
+        print("  SKIP  git is not installed")
+    else:
+        basic_env = engine.git_env("", "alice", "s3cret")
+        basic_header = basic_env.get("GIT_CONFIG_VALUE_0", "")
+        check("a login/password pair becomes a Basic header",
+              basic_header == "Authorization: Basic "
+              + base64.b64encode(b"alice:s3cret").decode(), basic_header)
+        token_env = engine.git_env("tok")
+        token_header = token_env.get("GIT_CONFIG_VALUE_0", "")
+        check("a token becomes the x-access-token Basic header",
+              token_header == "Authorization: Basic "
+              + base64.b64encode(b"x-access-token:tok").decode(), token_header)
+        both_env = engine.git_env("tok", "alice", "s3cret")
+        check("the login/password pair wins over a token",
+              both_env.get("GIT_CONFIG_VALUE_0") == basic_header,
+              str(both_env.get("GIT_CONFIG_VALUE_0")))
+        check("no credentials means no extra header", "GIT_CONFIG_VALUE_0" not in engine.git_env())
+        repo = WORK / "vault-repo"
+        (repo / "Notes").mkdir(parents=True)
+        (repo / "Root.md").write_text("# Root\n\nSee [[Notes/Child]].\n", encoding="utf-8")
+        (repo / "Notes" / "Child.md").write_text("# Child\n\nFirst version.\n", encoding="utf-8")
+
+        def git_cmd(*args):
+            return subprocess.run([git_bin, *args], cwd=repo, capture_output=True, text=True,
+                                  encoding="utf-8")
+
+        git_cmd("init", "-q")
+        git_cmd("branch", "-M", "main")
+        git_cmd("add", "-A")
+        git_cmd("-c", "user.name=test", "-c", "user.email=test@example.invalid",
+                "commit", "-qm", "init")
+        kb_git = WORK / "kb-git"
+        r = run("fetch", "--kind", "obsidian", "--url", str(repo), "--progress", kb=kb_git)
+        check("a git vault imports", r.returncode == 0 and "added      2" in r.stdout, r.stderr[-500:])
+        check("the repository is mirrored inside the base", (kb_git / "raw" / "git" / ".git").is_dir())
+        gin = manifest(kb_git)
+        root_md = (kb_git / gin["Root"]["path"]).read_text(encoding="utf-8")
+        check("the repository commit date is the source date",
+              re.search(r"source_updated: \d{4}-\d{2}-\d{2}", root_md) is not None, root_md[:300])
+        check("the note links to the other note",
+              gin["Notes/Child"]["path"].rsplit("/", 1)[-1] in root_md, root_md)
+
+        (repo / "Notes" / "Child.md").write_text("# Child\n\nSecond version.\n", encoding="utf-8")
+        git_cmd("add", "-A")
+        git_cmd("-c", "user.name=test", "-c", "user.email=test@example.invalid",
+                "commit", "-qm", "change")
+        r = run("fetch", "--kind", "obsidian", "--url", str(repo), kb=kb_git)
+        child_md = (kb_git / gin["Notes/Child"]["path"]).read_text(encoding="utf-8")
+        check("a repository update is picked up", "changed    1" in r.stdout, r.stdout)
+        check("the changed note has the new body", "Second version." in child_md, child_md)
+        check("the unchanged note is left alone", "unchanged  1" in r.stdout, r.stdout)
+
+        kb_sub = WORK / "kb-git-notes"
+        r = run("fetch", "--kind", "obsidian", "--url", str(repo), "--path", "Notes", kb=kb_sub)
+        check("a subfolder narrows the repository", "added      1" in r.stdout, r.stdout)
+        check("only the subfolder note is written", list(manifest(kb_sub)) == ["Child"],
+              str(list(manifest(kb_sub))))
+
+        r = run("inspect", "--git", str(repo), "--json")
+        git_info = json.loads(r.stdout.strip().splitlines()[-1])
+        check("inspect lists the repository branches",
+              git_info.get("ok") and "main" in git_info.get("branches", []), r.stdout[-300:])
+        r = run("inspect", "--git", str(repo), "--ref", "missing-branch", "--json")
+        check("inspect reports a missing ref", r.returncode == 2 and "git-ref-missing" in r.stdout,
+              r.stdout[-300:])
+
+    print("case 25: a pending stop ends an Obsidian run before it writes")
+    stop = WORK / "vault-cancel"
+    stop.write_text("stop", encoding="utf-8")
+    r = run("import", "--kind", "obsidian", "--vault", str(vault), "--cancel-file", str(stop),
+            kb=WORK / "kb-vault-cancel")
+    check("a pending stop ends the vault run",
+          r.returncode == 3 and "cancelled before the vault was read" in r.stderr, r.stderr[-300:])
+    check("the vault run removes the stop request", not stop.exists(), str(stop))
+    check("the vault run reports zeros", "added      0" in r.stdout, r.stdout)
+    check("nothing was written for a stopped vault run",
+          not (WORK / "kb-vault-cancel" / "MANIFEST.jsonl").exists(),
+          str(list((WORK / "kb-vault-cancel").glob("*")) if (WORK / "kb-vault-cancel").exists() else "missing"))
+
+    print("case 26: a vault over http with a login and password or a token")
+    if not git_bin:
+        print("  SKIP  git is not installed")
+    else:
+        http_root = WORK / "git-http"
+        http_root.mkdir(parents=True)
+        bare = http_root / "repo.git"
+        init = subprocess.run([git_bin, "init", "--bare", "-q", str(bare)],
+                              capture_output=True, text=True, encoding="utf-8")
+        push = subprocess.run([git_bin, "-C", str(repo), "push", "-q", str(bare), "main"],
+                              capture_output=True, text=True, encoding="utf-8")
+        check("a bare repository is prepared", init.returncode == 0 and push.returncode == 0,
+              (init.stderr + push.stderr)[-300:])
+        server = subprocess.Popen(
+            [PY, str(HERE / "mock_git_http.py"), "--root", str(http_root), "--port", "0"],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, encoding="utf-8")
+        try:
+            line = server.stdout.readline()
+            match = re.search(r"PORT=(\d+)", line)
+            check("the mock git http server starts", bool(match), line)
+            port = int(match.group(1)) if match else 0
+            url = f"http://127.0.0.1:{port}/repo.git"
+            r = run("fetch", "--kind", "obsidian", "--url", url, kb=WORK / "kb-http",
+                    env={"OBSIDIAN_GIT_USER": "alice", "OBSIDIAN_GIT_PASSWORD": "s3cret"})
+            check("http with a login and password imports",
+                  r.returncode == 0 and "added      2" in r.stdout,
+                  (r.stdout + r.stderr)[-500:])
+            r = run("fetch", "--kind", "obsidian", "--url", url, kb=WORK / "kb-http-token",
+                    env={"OBSIDIAN_GIT_TOKEN": "tok-123"})
+            check("http with a token imports",
+                  r.returncode == 0 and "added      2" in r.stdout,
+                  (r.stdout + r.stderr)[-500:])
+            r = run("fetch", "--kind", "obsidian", "--url", url, kb=WORK / "kb-http-anon")
+            check("http without credentials is a git auth failure",
+                  r.returncode == 2 and "git-auth" in r.stderr, r.stderr[-300:])
+        finally:
+            server.terminate()
+            try:
+                server.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                server.kill()
 
     print()
     if failures:

@@ -3,6 +3,79 @@
 Public releases start here. Earlier 2.x iterations were private pre-public builds and are not part
 of this history (their notes live in the private repository).
 
+## 1.2.0 — 2026-11-29
+
+### Added
+
+- **Obsidian as a third source kind.** A vault is read as a folder of markdown notes: the note's
+  vault-relative path (without `.md`) is the article id, a top-level folder is the space, and the
+  root notes belong to a space named after the vault. Frontmatter `title`, `updated` (or
+  `modified`/`date`) and `tags` are honoured; a repeated first heading is not duplicated.
+  `[[wikilinks]]`, `[[note|alias]]`, `[[note#heading]]`, `![[file.png]]` and relative markdown
+  links are resolved to articles of the same base, embedded files are copied into
+  `attachments/<token>/`, and links inside fenced blocks and inline code are left alone. `.obsidian`,
+  `.trash`, `.git` and dot-entries are not articles.
+- **A vault may be a local folder or a git repository.** `kb.py import --kind obsidian --vault DIR`
+  reads a folder; `kb.py fetch --kind obsidian --url GIT_URL [--ref main] [--path notes]` keeps a
+  shallow mirror in `<base>/raw/git` and re-reads it on every run, so a force-push is picked up and
+  removed files disappear. `git` is needed only for the repository mode; HTTP(S) and SSH addresses
+  both work, and a plain `http://` address is accepted for an internal server with a warning that its
+  credentials travel unencrypted. A token, or a login and password pair, for a private repository
+  travels through the environment, never through a command line or the URL. Both modes share one
+  credential record per source, like Confluence.
+- `kb.py inspect --vault DIR` and `--git URL [--ref]`: check a vault or a repository without a
+  base — notes and folders, branches and tags, a missing ref, missing git, authentication failure.
+- The settings page gains the kind, the folder picker, the repository fields (address, branch, sub
+  folder, token or login and password), and per-kind check/import labels. The location of a base that already
+  holds articles is read-only, like a Confluence base URL, and unlocks when the base is cleared;
+  an imported base keeps its origin for good.
+- Obsidian sources are scheduled like a file source: a due run re-reads the whole source, and the
+  diff decides what actually changed.
+
+### Fixed
+
+- **Saving a token or a password no longer resets the form.** “Save credentials” reloaded the whole
+  source from the registry, so a kind, repository address or vault path the user had just typed was
+  replaced by the saved defaults — most visibly on a fresh source, which jumped back to Confluence.
+  It now updates only the credential flags and leaves unsaved edits alone.
+- **Block lists in YAML frontmatter are read.** `tags:` followed by `  - one` lines used to parse
+  as an empty scalar, so every tag written that way was lost.
+- **A note consisting only of its title heading is not empty.** The duplicate-heading cleanup
+  removed the whole body of a one-line note, and the writer then skipped it as "empty after
+  render"; the heading is kept when nothing else is left.
+- **The import report names the vault or repository** through the source's target instead of an
+  empty dash for a source with no base URL.
+- **Deleting a base no longer fails on POSIX.** The cleanup replaced a directory's mode with
+  write-only before removing it, which left the directory untraversable; it now adds write
+  permission to the existing mode. On Windows the read-only git objects are still cleared.
+- **The schedule editor now saves.** The page sent `incrementalDays`/`fullDays` at the top level
+  while `POST /sources/:id` read only `schedule`, so a changed interval silently reverted. The page
+  now sends `schedule`, and the route accepts both shapes.
+- **A cancelled export no longer deletes the archive it was replacing.** Only the engine's temporary
+  file is removed; a pack that finished before the stop landed is reported as done.
+- **Two simultaneous import requests start one engine.** A per-source claim covers the credential
+  and identity checks, so a second request cannot spawn a writer against the same manifest and index.
+- **The page refreshes a source after its run.** Counts, the last-run panel and the locked fields were
+  stale until a reload, so Export and Clear stayed disabled after the first import.
+- **Git transport helpers are refused.** `ext::…` and `fd::…` execute the command they name; the
+  Host and the engine now reject them as a repository address, including an address restored from an
+  archive.
+- **An ambient git credential is not forwarded by “Check repository”.** The Host strips
+  `OBSIDIAN_GIT_*`, `CONFLUENCE_*` and `JIRA_*` from its own environment before adding the
+  credentials this source resolved.
+- **Deleting a source removes the files before the registry row** and reports a locked folder instead
+  of leaving an orphan base that a later source with the same id would inherit.
+- **A vault folder named `raw` or `attachments` is namespaced**, and article scanning compares paths
+  inside the base, so such articles are indexed and exported.
+- **One unreadable embedded file no longer aborts an Obsidian import**, and `--dry-run` copies no
+  attachments. A relative vault or export path is refused by the Host instead of resolving against
+  the application directory.
+
+### Known limitations
+
+- Renaming or moving an Obsidian note changes its id (the vault-relative path): the old article is
+  tombstoned and its hand-maintained frontmatter is not carried to the new one.
+
 ## 1.1.0 — 2026-11-29
 
 ### Added

@@ -1,6 +1,6 @@
 {
   "name": "dsh-knowledge-base-workspace",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "private": true,
   "type": "module",
   "description": "Repository scripts for dsh-knowledge-base: tests, packaging and the pre-publication secret check.",

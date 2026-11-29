@@ -25,6 +25,21 @@ review.
 The mock answers only the JQL it implements and returns `400` for the rest, so a test cannot pass on
 a query the mock silently ignored.
 
+## Obsidian
+
+| Vault | Status |
+|---|---|
+| A local folder of `*.md` notes | tested: notes, top-level folders as spaces, frontmatter, block-list tags, `[[wikilinks]]` and aliases, embeds, markdown links, reimport, tombstone |
+| A git repository, local address | tested: shallow clone, update after a commit, subfolder import, branch inspection |
+| A hosted repository over HTTP(S) | tested against the authenticated smart-HTTP mock in `engine/tests` with a login/password and with a token; a live GitHub/GitLab private repository was not tried |
+| SSH address | expected; uses the machine's own git and SSH setup, no credentials from the plugin |
+| `git` requirement | git 2.56 on Windows used in tests; any git with `--depth`, `fetch` and `ls-remote` is expected to work |
+| A vault inside a synced folder (OneDrive, Dropbox, Syncthing) | expected: the plugin only reads, and skips sync metadata such as `.stfolder` |
+
+Notes are read as UTF-8 (a BOM is tolerated); a note larger than 8 MB is reported and skipped, because
+a file that size is not a note. Obsidian-specific syntax without a markdown meaning (Dataview,
+Templater, block references) is preserved as text.
+
 ## Authentication
 
 - Jira has no anonymous answer to `/rest/api/2/myself`: a token it does not accept is a `401`, and
@@ -43,10 +58,11 @@ a query the mock silently ignored.
 | Electron | 44.7 | bundled with DSH |
 | Node | 24.21.0 | `>=22.5.0` (`node:sqlite`) |
 | Python | 3.12.14 (DSH runtime) | 3.12 tested; older versions are checked in CI |
-| Operating system | Windows 10/11 x64 | Windows tested; macOS and Linux expected, not verified |
+| Operating system | Windows 10/11 x64 for the app; Ubuntu 24.04/22.04 for the engine and plugin suites in CI | Windows tested; Linux is exercised by the engine and plugin suites in CI; macOS expected, not verified |
 
 ## Reporting a problem
 
-Include the output of `kb_status`, the plugin version, `kb.py --version`, the server version —
-Confluence or Jira — from its About page, the authentication mode, and the steps you took. Do not paste
-tokens or passwords; a screenshot of the settings page is enough.
+Include the output of `kb_status`, the plugin version, `kb.py --version`, `git --version` for an
+Obsidian repository, the server version — Confluence or Jira — from its About page, the
+authentication mode, and the steps you took. Do not paste tokens or passwords, and remove a private
+repository address if it is sensitive; a screenshot of the settings page is enough.

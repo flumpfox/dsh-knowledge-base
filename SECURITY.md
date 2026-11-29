@@ -18,6 +18,9 @@ within a week and to agree on a disclosure date with you.
   routes.
 - Import and export: command injection, file overwrite outside the chosen path, denial of service
   through a crafted archive or a large base.
+- Git credentials for an Obsidian repository (a token or a login and password): they must not reach
+  argv, the registry, a log line or an exported archive, and the address must not be able to smuggle
+  options into `git`.
 
 ## What is not in scope
 

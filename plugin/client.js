@@ -1,5 +1,5 @@
 /**
- * Settings section for the Confluence knowledge bases.
+ * Settings section for the knowledge bases.
  *
  * Plain ESM registered into the Settings navigation (`settings.section`) after
  * Plugins. One page edits every configured source: the source list on top, the
@@ -19,8 +19,14 @@ window.__ModuleLoader__.load({
 
     const NS = 'knowledge-base'
     const API = '/x-knowledge-base'
-    const KINDS = ['confluence', 'jira']
-    const SOURCES = ['api', 'file']
+    const KINDS = ['confluence', 'jira', 'obsidian']
+    const SOURCES = ['api', 'file', 'folder', 'git']
+    /** How each kind can arrive: Obsidian has no server and Confluence has no repo. */
+    const TYPE_SOURCES = {
+      confluence: ['api', 'file'],
+      jira: [],
+      obsidian: ['folder', 'git'],
+    }
     const AUTH_MODES = ['bearer', 'basic']
     // The stages the engine announces; a bar that reached its total while the
     // engine still writes articles is the difference between "working" and "hung".
@@ -238,6 +244,10 @@ window.__ModuleLoader__.load({
       const [auth, setAuth] = React.useState('bearer')
       const [baseUrl, setBaseUrl] = React.useState('')
       const [filePath, setFilePath] = React.useState('')
+      const [vaultPath, setVaultPath] = React.useState('')
+      const [gitUrl, setGitUrl] = React.useState('')
+      const [gitRef, setGitRef] = React.useState('')
+      const [gitSubdir, setGitSubdir] = React.useState('')
       const [jql, setJql] = React.useState('')
       const [token, setToken] = React.useState('')
       const [user, setUser] = React.useState('')
@@ -267,6 +277,7 @@ window.__ModuleLoader__.load({
       const [exportJob, setExportJob] = React.useState(null)
       const [exportConflict, setExportConflict] = React.useState(null)
       const [picking, setPicking] = React.useState(false)
+      const [pickingVault, setPickingVault] = React.useState(false)
       const [createOpen, setCreateOpen] = React.useState(false)
       const [newName, setNewName] = React.useState('')
       const [newId, setNewId] = React.useState('')
@@ -277,6 +288,8 @@ window.__ModuleLoader__.load({
       const locale = currentLocale()
       const ids = {
         baseUrl: React.useId(), token: React.useId(), filePath: React.useId(),
+        vaultPath: React.useId(), gitUrl: React.useId(), gitRef: React.useId(),
+        gitSubdir: React.useId(),
         filter: React.useId(), incremental: React.useId(), full: React.useId(),
         source: React.useId(), title: React.useId(), auth: React.useId(),
         user: React.useId(), password: React.useId(), name: React.useId(),
@@ -295,9 +308,18 @@ window.__ModuleLoader__.load({
         setName(data.name || '')
         setType(KINDS.includes(data.type) ? data.type : 'confluence')
         setSource(SOURCES.includes(data.source) ? data.source : 'api')
-        setAuth(AUTH_MODES.includes(data.auth) ? data.auth : 'bearer')
+        // A vault folder has no credentials; a repository takes a token or a
+        // login and password pair, whichever the source was saved with.
+        setAuth(data.type === 'obsidian'
+          ? (data.source === 'folder' ? 'bearer'
+            : (AUTH_MODES.includes(data.auth) ? data.auth : 'bearer'))
+          : (AUTH_MODES.includes(data.auth) ? data.auth : 'bearer'))
         setBaseUrl(data.baseUrl || '')
         setFilePath(data.filePath || '')
+        setVaultPath(data.vaultPath || '')
+        setGitUrl(data.gitUrl || '')
+        setGitRef(data.gitRef || '')
+        setGitSubdir(data.gitSubdir || '')
         setJql(data.jql || '')
         setUser(data.basicUser || '')
         setPassword('')
@@ -456,6 +478,17 @@ window.__ModuleLoader__.load({
         }
       }, [job?.state])
 
+      // A finished run changes counts, the last-run panel and the locked fields;
+      // without this refresh Export/Clear stay disabled and a just-frozen
+      // location still looks editable until the page is reloaded. The form is
+      // safe to replace: startImport saved it before the engine started.
+      const settledJob = Boolean(job && job.state !== 'running' && job.state !== 'idle')
+      React.useEffect(() => {
+        if (!settledJob || !selectedId) return
+        void loadSource(selectedId)
+        void loadList()
+      }, [settledJob, job?.finishedAt, selectedId])
+
       const run = async (action, task) => {
         setBusy(action)
         setNotice(null)
@@ -475,9 +508,16 @@ window.__ModuleLoader__.load({
         auth,
         baseUrl,
         filePath,
+        vaultPath,
+        gitUrl,
+        gitRef,
+        gitSubdir,
         jql,
         spaces: selected,
         spacesAll,
+        // The save route reads `schedule`; the flat names stay for older Hosts
+        // and for the legacy /config shim.
+        schedule: { incrementalDays, fullDays },
         incrementalDays,
         fullDays,
         locale,
@@ -496,7 +536,30 @@ window.__ModuleLoader__.load({
           : await call(`${sourcePath}/basic`, { method: 'POST', body: JSON.stringify({ user, password }) })
         setToken('')
         setPassword('')
-        await loadSource(selectedId)
+        // Saving a secret updates only the credential flags. Reloading the whole
+        // source here would discard every unsaved edit in the form — a new kind,
+        // a repository address, a vault path — and the page would jump back to
+        // the saved Confluence defaults right after "Save credentials".
+        setState(previous => {
+          if (!previous) return previous
+          // One credential record per source, so saving one mode clears the
+          // other flag: the page must not claim a token that the record no
+          // longer holds.
+          if (auth === 'bearer') {
+            return {
+              ...previous,
+              tokenConfigured: Boolean(answer.tokenConfigured),
+              basicConfigured: false,
+              basicUser: '',
+            }
+          }
+          return {
+            ...previous,
+            basicConfigured: Boolean(answer.basicConfigured),
+            basicUser: String(answer.basicUser || user || ''),
+            tokenConfigured: false,
+          }
+        })
         setNotice({
           tone: 'ok',
           text: auth === 'bearer'
@@ -512,7 +575,10 @@ window.__ModuleLoader__.load({
         })
         setToken('')
         setPassword('')
-        await loadSource(selectedId)
+        // Same rule as saving: drop the flags, keep the form as the user left it.
+        setState(previous => previous
+          ? { ...previous, tokenConfigured: false, basicConfigured: false, basicUser: '' }
+          : previous)
         setNotice({
           tone: 'ok',
           text: auth === 'bearer' ? t('token.deleted') : t('status.basicDeleted'),
@@ -520,14 +586,29 @@ window.__ModuleLoader__.load({
       })
 
       const checkSource = () => run('check', async () => {
-        const remote = type === 'jira' || source === 'api'
+        const obsidian = type === 'obsidian'
+        const remote = type === 'jira' || (type === 'confluence' && source === 'api')
         setCheckResult(null)
         try {
           // Only what the user typed travels. A stored secret is not in the form,
           // so its field is empty, and sending "" would read as "nothing saved".
-          const body = remote
-            ? { source: 'api', type, auth, baseUrl, jql }
-            : { source, type, filePath }
+          let body
+          if (obsidian) {
+            body = source === 'git'
+              ? { source: 'git', type, auth, gitUrl, gitRef, gitSubdir }
+              : { source: 'folder', type, vaultPath }
+          } else {
+            body = remote
+              ? { source: 'api', type, auth, baseUrl, jql }
+              : { source, type, filePath }
+          }
+          if (obsidian && source === 'git') {
+            if (auth === 'bearer' && token.trim()) body.token = token.trim()
+            if (auth === 'basic') {
+              if (user.trim()) body.user = user.trim()
+              if (password) body.password = password
+            }
+          }
           if (remote) {
             if (token.trim()) body.token = token.trim()
             if (user.trim()) body.user = user.trim()
@@ -535,17 +616,28 @@ window.__ModuleLoader__.load({
           }
           const data = await call(`${sourcePath}/test`, { method: 'POST', body: JSON.stringify(body) })
           setSpaces(data.spaces || [])
+          const spacesCount = (data.spaces || []).length
           setCheckResult({
             tone: 'ok',
-            text: remote
-              ? (data.identity?.username
-                ? t('test.connectionOkAs', { user: data.identity.username, count: (data.spaces || []).length })
-                : t('test.connectionOk', { count: (data.spaces || []).length }))
-              : ((data.spaces || []).length
-                ? t('test.fileOk', {
-                  pages: data.pages, spaces: (data.spaces || []).length, size: formatBytes(data.bytes, t) || '—',
+            text: obsidian
+              ? (source === 'git'
+                ? t('test.gitOk', {
+                  branches: (data.branches || []).length,
+                  tags: (data.tags || []).length,
+                  ref: data.defaultRef || '',
                 })
-                : t('test.fileOkNoSpaces', { pages: data.pages, size: formatBytes(data.bytes, t) || '—' })),
+                : (spacesCount
+                  ? t('test.vaultOk', { notes: data.notes || 0, spaces: spacesCount })
+                  : t('test.vaultOkNoSpaces', { notes: data.notes || 0 })))
+              : remote
+                ? (data.identity?.username
+                  ? t('test.connectionOkAs', { user: data.identity.username, count: spacesCount })
+                  : t('test.connectionOk', { count: spacesCount }))
+                : (spacesCount
+                  ? t('test.fileOk', {
+                    pages: data.pages, spaces: spacesCount, size: formatBytes(data.bytes, t) || '—',
+                  })
+                  : t('test.fileOkNoSpaces', { pages: data.pages, size: formatBytes(data.bytes, t) || '—' })),
           })
         } catch (error) {
           // The answer belongs under the button that asked the question.
@@ -636,6 +728,21 @@ window.__ModuleLoader__.load({
           }
         } finally {
           setPicking(false)
+        }
+      })
+
+      /** Pick the Obsidian folder: the same native dialog the export panel uses. */
+      const pickVault = () => run('pickVault', async () => {
+        setPickingVault(true)
+        try {
+          const data = await call('/pick-folder', { method: 'POST', body: JSON.stringify({}) })
+          if (data.path) {
+            setVaultPath(data.path)
+            setSpaces([])
+            setCheckResult(null)
+          }
+        } finally {
+          setPickingVault(false)
         }
       })
 
@@ -860,32 +967,48 @@ window.__ModuleLoader__.load({
         count: state.articleCount ?? 0,
       })
       const selectedTotal = new Set(selected).size
-      // A Jira source is always a server source: its articles come from the API.
-      const remote = type === 'jira' || source === 'api'
+      // A Jira source is always a server source; an Obsidian source is a folder
+      // or a repository, and both are local in the sense that they have no
+      // server identity to sign in to.
+      const obsidian = type === 'obsidian'
+      const folder = obsidian && source === 'folder'
+      const git = obsidian && source === 'git'
+      const remote = type === 'jira' || (type === 'confluence' && source === 'api')
       const kindLocked = Boolean(state.kindLocked)
+      const locationLocked = obsidian && Boolean(state.locationLocked)
       const savedCredential = auth === 'bearer' ? Boolean(state.tokenConfigured) : Boolean(state.basicConfigured)
       // Jira needs a scope of its own: a project selection or a query.
       const scoped = type === 'jira'
         ? (spacesAll || selectedTotal > 0 || Boolean(jql.trim()))
-        : (spacesAll || selectedTotal > 0 || spaces.length === 0)
-      const canCheck = remote
-        ? Boolean(baseUrl.trim()) && (savedCredential || (auth === 'bearer' ? Boolean(token.trim()) : Boolean(user.trim() && password)))
-        : Boolean(filePath.trim())
+        : obsidian ? true : (spacesAll || selectedTotal > 0 || spaces.length === 0)
+      const locationReady = remote ? Boolean(baseUrl.trim())
+        : folder ? Boolean(vaultPath.trim())
+          : git ? Boolean(gitUrl.trim())
+            : Boolean(filePath.trim())
+      const typedCredential = auth === 'bearer'
+        ? Boolean(token.trim()) : Boolean(user.trim() && password)
+      const canCheck = remote ? (locationReady && (savedCredential || typedCredential)) : locationReady
       // Why the check button is disabled, said where the button is.
       const cannotCheckBy = canCheck ? ''
         : remote
           ? (!baseUrl.trim() ? 'error.url.empty'
             : (auth === 'bearer' ? 'error.tokenMissing' : 'error.basicMissing'))
-          : 'error.filePathMissing'
+          : folder ? 'error.vaultPathMissing'
+            : git ? 'error.gitUrlEmpty'
+              : 'error.filePathMissing'
       const canImport = running ? false : (remote
         ? Boolean(baseUrl.trim()) && savedCredential && scoped
-        : Boolean(filePath.trim()) && scoped)
+        : folder ? Boolean(vaultPath.trim()) && scoped
+          : git ? Boolean(gitUrl.trim())
+            : Boolean(filePath.trim()) && scoped)
       const blockedBy = canImport || running ? ''
         : remote
           ? (!baseUrl.trim() ? 'error.url.empty'
             : !savedCredential ? (auth === 'bearer' ? 'error.tokenMissing' : 'error.basicMissing')
               : type === 'jira' ? 'error.noScope' : 'error.noSpaces')
-          : !filePath.trim() ? 'error.filePathMissing' : 'error.noSpaces'
+          : folder ? 'error.vaultPathMissing'
+            : git ? 'error.gitUrlEmpty'
+              : !filePath.trim() ? 'error.filePathMissing' : 'error.noSpaces'
 
       const progress = job?.progress || { done: 0, total: 0, space: '', percent: null }
       const jobLabel = !job || job.state === 'idle'
@@ -1005,9 +1128,15 @@ window.__ModuleLoader__.load({
                   checked: type === value, disabled: running || Boolean(busy) || kindLocked,
                   onChange: () => {
                     setType(value)
+                    // The transport and the containers belong to the kind.
                     if (value === 'jira') setSource('api')
-                    // Containers and ids belong to the kind: a Confluence space key
-                    // is not a Jira project key, so nothing carries over.
+                    else if (value === 'obsidian') {
+                      setSource('folder')
+                      setAuth('bearer')
+                      // A vault with no subfolders is imported whole; a fresh
+                      // Obsidian source starts that way until folders are picked.
+                      setSpacesAll(true)
+                    } else setSource('api')
                     setSpaces([])
                     setSelected([])
                     setFilter('')
@@ -1017,25 +1146,186 @@ window.__ModuleLoader__.load({
                 t(`type.${value}`)))),
             h('p', { className: 'ckb-hint' },
               (kindLocked ? `${t('type.locked')} ` : '')
-              + t(type === 'jira' ? 'type.jiraHint' : 'type.confluenceHint'))),
+              + t(type === 'jira' ? 'type.jiraHint'
+                : type === 'obsidian' ? 'type.obsidianHint' : 'type.confluenceHint'))),
 
           type === 'jira' ? null : h('fieldset', { className: 'ckb-block', style: { border: 0, padding: 0, margin: 0 } },
             h('legend', { className: 'ckb-title', style: { padding: 0 } }, t('source.legend')),
             h('div', { className: 'ckb-choices' },
-              SOURCES.map(value => h('label', { key: value, className: 'ckb-choice', htmlFor: `${ids.source}-${value}` },
+              (TYPE_SOURCES[type] || SOURCES).map(value => h('label', { key: value, className: 'ckb-choice', htmlFor: `${ids.source}-${value}` },
                 h('input', {
                   id: `${ids.source}-${value}`, type: 'radio', name: ids.source, value,
                   checked: source === value, disabled: running || Boolean(busy),
                   onChange: () => {
                     setSource(value)
+                    setSpaces([])
+                    setSelected([])
                     setCheckResult(null)
                   },
                 }),
                 t(`source.${value}`)))),
-            h('p', { className: 'ckb-hint' }, t(source === 'api' ? 'source.apiHint' : 'source.fileHint'))),
+            h('p', { className: 'ckb-hint' }, t(`source.${source}Hint`))),
 
           h('div', { className: 'ckb-panel' },
-            remote ? [
+            obsidian
+              ? (folder ? [
+                h(Field, {
+                  key: 'vault',
+                  id: ids.vaultPath,
+                  label: t('field.vaultPath'),
+                  hint: locationLocked
+                    ? (state.imported ? t('field.locationImported') : t('field.locationLocked'))
+                    : t('field.vaultPathHint'),
+                },
+                h('div', { className: 'ckb-row' },
+                  h('input', {
+                    id: ids.vaultPath, className: 'ckb-input ckb-grow', type: 'text', value: vaultPath,
+                    placeholder: t('field.vaultPathPlaceholder'),
+                    autoComplete: 'off', spellCheck: false, disabled: running,
+                    readOnly: locationLocked,
+                    'aria-describedby': `${ids.vaultPath}-hint`,
+                    onChange: event => {
+                      setVaultPath(event.target.value)
+                      // Another folder holds other top-level folders: the list on
+                      // screen describes the previous one.
+                      if (spaces.length) setSpaces([])
+                      setCheckResult(null)
+                    },
+                  }),
+                  h('button', {
+                    type: 'button', className: 'ckb-btn',
+                    disabled: running || pickingVault || locationLocked,
+                    onClick: pickVault,
+                  }, pickingVault ? t('field.picking') : t('field.browse')))),
+              ] : [
+                h(Field, {
+                  key: 'gitUrl',
+                  id: ids.gitUrl,
+                  label: t('field.gitUrl'),
+                  hint: locationLocked
+                    ? (state.imported ? t('field.locationImported') : t('field.locationLocked'))
+                    : t('field.gitUrlHint'),
+                },
+                h('input', {
+                  id: ids.gitUrl, className: 'ckb-input', type: 'text', value: gitUrl,
+                  placeholder: t('field.gitUrlPlaceholder'),
+                  autoComplete: 'off', spellCheck: false, disabled: running,
+                  readOnly: locationLocked,
+                  'aria-describedby': `${ids.gitUrl}-hint`,
+                  onChange: event => {
+                    setGitUrl(event.target.value)
+                    setCheckResult(null)
+                  },
+                })),
+                /^http:\/\//i.test(gitUrl.trim())
+                  ? h('p', { className: 'ckb-hint ckb-danger' }, t('field.gitHttpInsecure'))
+                  : null,
+                h(Field, {
+                  key: 'gitRef', id: ids.gitRef, label: t('field.gitRef'), hint: t('field.gitRefHint'),
+                },
+                h('input', {
+                  id: ids.gitRef, className: 'ckb-input', type: 'text', value: gitRef,
+                  placeholder: t('field.gitRefPlaceholder'),
+                  autoComplete: 'off', spellCheck: false, disabled: running, readOnly: locationLocked,
+                  'aria-describedby': `${ids.gitRef}-hint`,
+                  onChange: event => {
+                    setGitRef(event.target.value)
+                    setCheckResult(null)
+                  },
+                })),
+                h(Field, {
+                  key: 'gitSubdir', id: ids.gitSubdir, label: t('field.gitSubdir'),
+                  hint: t('field.gitSubdirHint'),
+                },
+                h('input', {
+                  id: ids.gitSubdir, className: 'ckb-input', type: 'text', value: gitSubdir,
+                  placeholder: t('field.gitSubdirPlaceholder'),
+                  autoComplete: 'off', spellCheck: false, disabled: running, readOnly: locationLocked,
+                  'aria-describedby': `${ids.gitSubdir}-hint`,
+                  onChange: event => {
+                    setGitSubdir(event.target.value)
+                    setCheckResult(null)
+                  },
+                })),
+                h('fieldset', { key: 'gitAuth', className: 'ckb-field', style: { border: 0, margin: 0 } },
+                  h('legend', { className: 'ckb-label', style: { padding: 0 } }, t('auth.legend')),
+                  h('div', { className: 'ckb-choices' },
+                    AUTH_MODES.map(mode => h('label', { key: mode, className: 'ckb-choice', htmlFor: `${ids.auth}-${mode}` },
+                      h('input', {
+                        id: `${ids.auth}-${mode}`, type: 'radio', name: ids.auth, value: mode,
+                        checked: auth === mode, disabled: running || Boolean(busy),
+                        onChange: () => {
+                          setAuth(mode)
+                          setCheckResult(null)
+                        },
+                      }),
+                      t(`auth.${mode}`)))),
+                  h('p', { className: 'ckb-hint' },
+                    t(auth === 'bearer' ? 'auth.gitBearerHint' : 'auth.gitBasicHint'))),
+                auth === 'bearer'
+                  ? h(Field, {
+                    key: 'gitToken', id: ids.token, label: t('field.token'),
+                    hint: t('field.gitTokenHint'),
+                  },
+                  h('div', { className: 'ckb-row' },
+                    h('input', {
+                      id: ids.token, className: 'ckb-input ckb-grow', type: 'password',
+                      value: token, autoComplete: 'off',
+                      placeholder: state.tokenConfigured ? t('field.tokenStored') : t('field.tokenEmpty'),
+                      disabled: running || busy === 'credential' || state.credentialsAvailable === false,
+                      'aria-describedby': `${ids.token}-hint`,
+                      onChange: event => {
+                        setToken(event.target.value)
+                        setCheckResult(null)
+                      },
+                    }),
+                    h('button', {
+                      type: 'button', className: 'ckb-btn', onClick: saveCredential,
+                      disabled: running || busy === 'credential' || !token.trim() || state.credentialsAvailable === false,
+                    }, t('field.tokenSave')),
+                    h('button', {
+                      type: 'button', className: 'ckb-btn', 'data-kind': 'quiet', onClick: deleteCredential,
+                      disabled: running || busy === 'credential' || !state.tokenConfigured || state.credentialsAvailable === false,
+                    }, t('field.tokenDelete'))),
+                  state.credentialsAvailable === false ? t('error.credentials') : null)
+                  : h(Field, {
+                    key: 'gitBasic', id: ids.user, label: t('field.user'), hint: t('field.passwordHint'),
+                  },
+                  h('div', { className: 'ckb-row' },
+                    h('input', {
+                      id: ids.user, className: 'ckb-input ckb-grow', type: 'text',
+                      value: user, autoComplete: 'username', spellCheck: false,
+                      placeholder: state.basicUser || t('field.userPlaceholder'),
+                      disabled: running || busy === 'credential' || state.credentialsAvailable === false,
+                      'aria-describedby': `${ids.user}-hint`,
+                      onChange: event => {
+                        setUser(event.target.value)
+                        setCheckResult(null)
+                      },
+                    }),
+                    h('input', {
+                      id: ids.password, className: 'ckb-input ckb-grow', type: 'password',
+                      value: password, autoComplete: 'current-password',
+                      placeholder: state.basicConfigured ? t('field.passwordStored') : t('field.password'),
+                      disabled: running || busy === 'credential' || state.credentialsAvailable === false,
+                      'aria-label': t('field.password'),
+                      onChange: event => {
+                        setPassword(event.target.value)
+                        setCheckResult(null)
+                      },
+                    }),
+                    h('button', {
+                      type: 'button', className: 'ckb-btn', onClick: saveCredential,
+                      disabled: running || busy === 'credential' || !user.trim() || !password
+                        || state.credentialsAvailable === false,
+                    }, t('action.saveCredentials')),
+                    h('button', {
+                      type: 'button', className: 'ckb-btn', 'data-kind': 'quiet', onClick: deleteCredential,
+                      disabled: running || busy === 'credential' || !state.basicConfigured || state.credentialsAvailable === false,
+                    }, t('action.deleteCredentials'))),
+                  state.credentialsAvailable === false ? t('error.credentials') : null),
+              ])
+              : remote ? [
               h(Field, {
                 key: 'url',
                 id: ids.baseUrl,
@@ -1160,7 +1450,9 @@ window.__ModuleLoader__.load({
             h('button', {
               type: 'button', className: 'ckb-btn', disabled: Boolean(busy) || running || !canCheck,
               onClick: checkSource,
-            }, remote ? t('action.checkConnection') : t('action.checkFile')),
+            }, remote ? t('action.checkConnection')
+              : folder ? t('action.checkFolder')
+                : git ? t('action.checkGit') : t('action.checkFile')),
             h('button', {
               type: 'button', className: 'ckb-btn', disabled: Boolean(busy) || running,
               onClick: saveSettings,
@@ -1180,70 +1472,79 @@ window.__ModuleLoader__.load({
             : (cannotCheckBy ? h('p', { className: 'ckb-hint' }, t(cannotCheckBy)) : null)),
 
         // ---- spaces -------------------------------------------------------
-        h('div', { className: 'ckb-block' },
-          h('div', { className: 'ckb-inline' },
-            h('h3', { className: 'ckb-title' }, t(type === 'jira' ? 'spaces.titleJira' : 'spaces.title')),
-            h('span', { className: 'ckb-count' }, spaces.length
-              ? t('spaces.selected', { selected: selectedTotal, total: spaces.length })
-              : t('spaces.selectedOnly', { selected: selectedTotal }))),
-          h('label', { className: 'ckb-choice' },
-            h('input', {
-              type: 'checkbox', checked: spacesAll, disabled: running,
-              onChange: event => setSpacesAll(event.target.checked),
-            }),
-            t(type === 'jira' ? 'spaces.allJira' : 'spaces.all')),
-          spacesAll
-            ? h('p', { className: 'ckb-hint' }, t(type === 'jira' ? 'spaces.allHintJira' : 'spaces.allHint'))
-            : null,
-          !remote && spaces.length === 0
-            ? h('p', { className: 'ckb-hint' }, t('spaces.fileAllHint'))
-            : null,
+        git
+          ? h('div', { className: 'ckb-block' },
+            h('h3', { className: 'ckb-title' }, t('spaces.titleVault')),
+            h('p', { className: 'ckb-hint' }, t('spaces.gitAllHint')))
+          : h('div', { className: 'ckb-block' },
+            h('div', { className: 'ckb-inline' },
+              h('h3', { className: 'ckb-title' }, t(type === 'jira' ? 'spaces.titleJira'
+                : folder ? 'spaces.titleVault' : 'spaces.title')),
+              h('span', { className: 'ckb-count' }, spaces.length
+                ? t('spaces.selected', { selected: selectedTotal, total: spaces.length })
+                : t('spaces.selectedOnly', { selected: selectedTotal }))),
+            h('label', { className: 'ckb-choice' },
+              h('input', {
+                type: 'checkbox', checked: spacesAll, disabled: running,
+                onChange: event => setSpacesAll(event.target.checked),
+              }),
+              t(type === 'jira' ? 'spaces.allJira' : folder ? 'spaces.allVault' : 'spaces.all')),
+            spacesAll
+              ? h('p', { className: 'ckb-hint' }, t(type === 'jira' ? 'spaces.allHintJira'
+                : folder ? 'spaces.allHintVault' : 'spaces.allHint'))
+              : null,
+            !remote && spaces.length === 0
+              ? h('p', { className: 'ckb-hint' }, t(folder ? 'spaces.vaultNoFolders' : 'spaces.fileAllHint'))
+              : null,
 
-          h('div', { className: 'ckb-row' },
-            h('label', { className: 'ckb-sr', htmlFor: ids.filter }, t('spaces.filter')),
-            h('input', {
-              id: ids.filter, className: 'ckb-input ckb-grow', type: 'search',
-              value: filter, placeholder: t('spaces.filter'), 'aria-label': t('spaces.filter'),
-              disabled: spaces.length === 0,
-              onChange: event => setFilter(event.target.value),
-            }),
-            h('button', {
-              type: 'button', className: 'ckb-btn',
-              disabled: spaces.length === 0 || running || filtered.length === 0,
-              onClick: selectAllFiltered,
-            }, t('spaces.selectAll')),
-            h('button', {
-              type: 'button', className: 'ckb-btn',
-              disabled: selectedTotal === 0 || running, onClick: clearSelection,
-            }, t('spaces.clear'))),
+            h('div', { className: 'ckb-row' },
+              h('label', { className: 'ckb-sr', htmlFor: ids.filter }, t('spaces.filter')),
+              h('input', {
+                id: ids.filter, className: 'ckb-input ckb-grow', type: 'search',
+                value: filter, placeholder: t('spaces.filter'), 'aria-label': t('spaces.filter'),
+                disabled: spaces.length === 0,
+                onChange: event => setFilter(event.target.value),
+              }),
+              h('button', {
+                type: 'button', className: 'ckb-btn',
+                disabled: spaces.length === 0 || running || filtered.length === 0,
+                onClick: selectAllFiltered,
+              }, t('spaces.selectAll')),
+              h('button', {
+                type: 'button', className: 'ckb-btn',
+                disabled: selectedTotal === 0 || running, onClick: clearSelection,
+              }, t('spaces.clear'))),
 
-          spaces.length === 0
-            ? (!remote ? null : h('p', { className: 'ckb-hint' }, t(type === 'jira' ? 'spaces.emptyJira' : 'spaces.emptyBoth')))
-            : filtered.length === 0
-              ? h('p', { className: 'ckb-hint' }, t('spaces.filteredEmpty'))
-              : h(SpaceList, {
-                rows: filtered,
-                selected,
-                running,
-                disabled: spacesAll,
-                label: t('aria.spaces'),
-                onToggle: toggleSpace,
-                t,
-              })),
+            spaces.length === 0
+              ? (!remote ? null : h('p', { className: 'ckb-hint' }, t(type === 'jira' ? 'spaces.emptyJira' : 'spaces.emptyBoth')))
+              : filtered.length === 0
+                ? h('p', { className: 'ckb-hint' }, t('spaces.filteredEmpty'))
+                : h(SpaceList, {
+                  rows: filtered,
+                  selected,
+                  running,
+                  disabled: spacesAll,
+                  label: t('aria.spaces'),
+                  onToggle: toggleSpace,
+                  t,
+                })),
 
         // ---- schedule -----------------------------------------------------
         h('div', { className: 'ckb-block' },
           h('h3', { className: 'ckb-title' }, t('schedule.title')),
           h('p', { className: 'ckb-hint' }, t('schedule.hint')),
-          !remote ? h('p', { className: 'ckb-hint' }, t('schedule.fileHint')) : null,
+          obsidian
+            ? h('p', { className: 'ckb-hint' }, t('schedule.vaultHint'))
+            : (!remote ? h('p', { className: 'ckb-hint' }, t('schedule.fileHint')) : null),
           h('div', { className: 'ckb-row' },
-            h('label', { className: 'ckb-choice', htmlFor: ids.incremental }, t('schedule.incremental')),
+            h('label', { className: 'ckb-choice', htmlFor: ids.incremental },
+              t(obsidian ? 'schedule.everyDays' : 'schedule.incremental')),
             h('input', {
               id: ids.incremental, className: 'ckb-input ckb-num', type: 'number', min: 1, max: 3650,
               value: incrementalDays, disabled: running,
               onChange: event => setIncrementalDays(Number(event.target.value) || 7),
             })),
-          h('div', { className: 'ckb-row' },
+          obsidian ? null : h('div', { className: 'ckb-row' },
             h('label', { className: 'ckb-choice', htmlFor: ids.full }, t('schedule.full')),
             h('input', {
               id: ids.full, className: 'ckb-input ckb-num', type: 'number', min: 1, max: 3650,
@@ -1263,7 +1564,8 @@ window.__ModuleLoader__.load({
               type: 'button', className: 'ckb-btn', 'data-kind': 'primary',
               disabled: !canImport || Boolean(busy),
               onClick: () => startImport(false),
-            }, remote ? t('action.importIncremental') : t('action.importFile')),
+            }, remote ? t('action.importIncremental')
+              : obsidian ? t('action.importVault') : t('action.importFile')),
             remote
               ? h('button', {
                 type: 'button', className: 'ckb-btn',

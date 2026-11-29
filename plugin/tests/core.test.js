@@ -3,7 +3,7 @@ import { test } from 'node:test'
 import {
   ProgressState, articlePath, clampInt, dueMode, elapsedMs, formatBytes, interpolate,
   normalizeBaseUrl, pageUrl, parseImportSummary, parseInspect, parsePhaseLine, parseProgressLine,
-  validateBaseUrl,
+  sourceArticleUrl, validateBaseUrl, validateGitUrl,
 } from '../lib/core.js'
 
 test('progress lines follow the documented shape', () => {
@@ -96,6 +96,21 @@ test('schedule arithmetic answers "full", "incremental", or nothing', () => {
   assert.equal(dueMode({ ...file, lastSuccess: days(1) }, now), '')
   assert.equal(dueMode({ ...file, lastSuccess: days(9) }, now), 'full')
   assert.equal(dueMode({ ...file, lastSuccess: '', lastFull: '' }, now), 'full')
+  // An Obsidian vault is a whole-source read as well: a due run is a full pass.
+  const vault = {
+    type: 'obsidian',
+    source: 'folder',
+    vaultPath: 'C:\\vaults\\notes',
+    schedule: { incrementalDays: 5, fullDays: 30 },
+  }
+  assert.equal(dueMode({ ...vault, lastSuccess: '' }, now), 'full')
+  assert.equal(dueMode({ ...vault, lastSuccess: days(1) }, now), '')
+  assert.equal(dueMode({ ...vault, lastSuccess: days(6) }, now), 'full')
+  assert.equal(dueMode({ ...vault, vaultPath: '' }, now), '')
+  const repo = { ...vault, source: 'git', vaultPath: '', gitUrl: 'https://github.com/o/r.git' }
+  assert.equal(dueMode({ ...repo, lastSuccess: days(1) }, now), '')
+  assert.equal(dueMode({ ...repo, lastSuccess: days(9) }, now), 'full')
+  assert.equal(dueMode({ ...repo, gitUrl: '' }, now), '')
 })
 
 test('interpolation leaves unknown placeholders alone', () => {
@@ -166,4 +181,54 @@ test('a phase line names the stage, and nothing else does', () => {
   assert.equal(parsePhaseLine('PROGRESS 1/2 DBA'), null)
   assert.equal(parsePhaseLine('jql:  created >= "1970-01-01" ORDER BY updated ASC'), null)
   assert.equal(parsePhaseLine(null), null)
+})
+
+test('a git address is validated before it reaches the command line', () => {
+  assert.equal(validateGitUrl('').code, 'git.empty')
+  assert.equal(validateGitUrl('   ').code, 'git.empty')
+  // A leading dash would be read by git as an option, not a repository.
+  assert.equal(validateGitUrl('--upload-pack=evil').code, 'git.invalid')
+  assert.equal(validateGitUrl('ext::sh -c id').code, 'git.invalid',
+    'a git transport helper executes its command')
+  assert.equal(validateGitUrl('fd::3').code, 'git.invalid')
+  assert.equal(validateGitUrl('https://github.com/o/r\n--x').code, 'git.invalid')
+  // A secret in the URL would land in the registry and in logs.
+  assert.equal(validateGitUrl('https://user:token@github.com/o/r.git').code, 'git.credentials')
+  assert.equal(validateGitUrl('ftp://github.com/o/r.git').code, 'git.scheme')
+  assert.equal(validateGitUrl('https://github.com/o/r.git').ok, true)
+  assert.equal(validateGitUrl('http://git.internal.local/g/repo.git').ok, true,
+    'plain HTTP is allowed for an internal server')
+  assert.equal(validateGitUrl('ssh://git@github.com/o/r.git').ok, true)
+  assert.equal(validateGitUrl('git@github.com:o/r.git').ok, true)
+  assert.equal(validateGitUrl('C:\\vaults\\notes').ok, true, 'a local path is a repository address too')
+})
+
+test('an Obsidian article links to its note or its repository file', () => {
+  const folder = {
+    type: 'obsidian', source: 'folder', vaultPath: 'C:\\Users\\me\\Notes',
+  }
+  assert.equal(sourceArticleUrl(folder, 'Projects/Alpha'),
+    'file:///C:/Users/me/Notes/Projects/Alpha.md')
+  assert.equal(sourceArticleUrl({ ...folder, vaultPath: '' }, 'Projects/Alpha'), '')
+  assert.equal(sourceArticleUrl({ ...folder, vaultPath: '/srv/notes' }, 'Alpha'),
+    'file:///srv/notes/Alpha.md')
+
+  const repo = {
+    type: 'obsidian', source: 'git', gitUrl: 'https://github.com/owner/vault.git',
+    gitRef: 'main', gitSubdir: 'notes',
+  }
+  assert.equal(sourceArticleUrl(repo, 'Projects/Alpha'),
+    'https://github.com/owner/vault/blob/main/notes/Projects/Alpha.md')
+  assert.equal(sourceArticleUrl({ ...repo, gitRef: '' }, 'Alpha'),
+    'https://github.com/owner/vault/blob/HEAD/notes/Alpha.md')
+  assert.equal(sourceArticleUrl({ ...repo, gitRef: 'feature/x' }, 'A'),
+    'https://github.com/owner/vault/blob/feature/x/notes/A.md',
+    'a branch with a slash stays a path, not an encoded segment')
+  assert.equal(sourceArticleUrl({ ...repo, gitUrl: 'https://gitlab.example.local/o/r.git' }, 'A'),
+    'https://gitlab.example.local/o/r/-/blob/main/notes/A.md')
+  assert.equal(sourceArticleUrl({ ...repo, gitUrl: 'https://git.example.local/o/r.git' }, 'A'),
+    'https://git.example.local/o/r', 'an unknown host keeps the repository address')
+  // A Confluence or Jira source keeps the old answer.
+  assert.equal(sourceArticleUrl({ type: 'jira', baseUrl: 'https://jira.example.local' }, 'OPS-1'),
+    'https://jira.example.local/browse/OPS-1')
 })

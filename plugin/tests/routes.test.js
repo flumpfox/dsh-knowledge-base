@@ -1430,6 +1430,144 @@ test('the phase the engine announces reaches the page, and every phase has a lab
   })
 })
 
+test('an Obsidian folder is checked, imported, and its location is frozen', async () => {
+  await withHome('obsidian-folder', async () => {
+    const plugin = await boot()
+    try {
+      const vault = join(work, 'vault-routes')
+      mkdirSync(join(vault, 'Notes'), { recursive: true })
+      writeFileSync(join(vault, 'Notes', 'Alpha.md'), '# Alpha\n\nSee [[Beta]].\n')
+      writeFileSync(join(vault, 'Beta.md'), '# Beta\n\nBack.\n')
+
+      const created = await plugin.call('/sources', {
+        method: 'POST',
+        body: { id: 'notes', name: 'Notes', type: 'obsidian', source: 'folder', vaultPath: vault },
+      })
+      assert.equal(created.status, 200, created.text)
+      const initial = await plugin.call('/sources/notes/state')
+      assert.equal(initial.data.type, 'obsidian')
+      assert.equal(initial.data.source, 'folder')
+      assert.equal(initial.data.locationLocked, false)
+
+      const checked = await plugin.call('/sources/notes/test', {
+        method: 'POST', body: { type: 'obsidian', source: 'folder', vaultPath: vault },
+      })
+      assert.equal(checked.status, 200, checked.text)
+      assert.equal(checked.data.notes, 2)
+      assert.deepEqual(checked.data.spaces.map(row => row.key).sort(),
+        ['Notes', 'vault-routes'], 'the vault folder name is the space of root notes')
+      const spaces = await plugin.call('/sources/notes/spaces')
+      assert.equal(spaces.status, 200, spaces.text)
+      assert.equal(spaces.data.spaces.length, 2)
+
+      const started = await plugin.call('/sources/notes/import', {
+        method: 'POST', body: { full: true, locale: 'en' },
+      })
+      assert.equal(started.status, 200, started.text)
+      const job = await waitForJob(plugin, current => current.state !== 'running',
+        { path: '/sources/notes/job' })
+      assert.equal(job.state, 'done', JSON.stringify(job.error))
+      assert.equal(job.stats.added, 2)
+
+      const after = await plugin.call('/sources/notes/state')
+      assert.equal(after.data.articleCount, 2)
+      assert.equal(after.data.locationLocked, true, 'articles record where they came from')
+      const locked = await plugin.call('/sources/notes', {
+        method: 'POST', body: { vaultPath: join(work, 'another-vault') },
+      })
+      assert.equal(locked.status, 400, locked.text)
+      assert.equal(locked.data.error, 'error.locationLocked')
+
+      // Clearing the base releases the location, exactly like a base URL.
+      const cleared = await plugin.call('/sources/notes/clear', { method: 'POST', body: {} })
+      assert.equal(cleared.status, 200, cleared.text)
+      assert.equal(cleared.data.source.locationLocked, false)
+    } finally {
+      await plugin.close()
+    }
+  })
+})
+
+test('an Obsidian repository is checked and imported through the Host', async () => {
+  const git = 'git'
+  let available = true
+  try {
+    execFileSync(git, ['--version'], { stdio: 'ignore' })
+  } catch {
+    available = false
+  }
+  if (!available) {
+    console.log('skip: git is not installed')
+    return
+  }
+  await withHome('obsidian-git', async () => {
+    const plugin = await boot()
+    try {
+      const repo = join(work, 'repo-routes')
+      mkdirSync(join(repo, 'Notes'), { recursive: true })
+      writeFileSync(join(repo, 'Root.md'), '# Root\n')
+      writeFileSync(join(repo, 'Notes', 'Child.md'), '# Child\n')
+      const run = (...args) => execFileSync(git, args, { cwd: repo, stdio: 'ignore' })
+      run('init', '-q')
+      run('branch', '-M', 'main')
+      run('add', '-A')
+      run('-c', 'user.name=test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'init')
+
+      await plugin.call('/sources', {
+        method: 'POST',
+        body: {
+          id: 'repo', name: 'Repo', type: 'obsidian', source: 'git',
+          gitUrl: repo, gitRef: 'main', gitSubdir: '',
+        },
+      })
+      const checked = await plugin.call('/sources/repo/test', {
+        method: 'POST', body: { type: 'obsidian', source: 'git', gitUrl: repo, gitRef: 'main' },
+      })
+      assert.equal(checked.status, 200, checked.text)
+      assert.ok(checked.data.branches.includes('main'), checked.text)
+
+      // A repository accepts a token or a login/password pair; the pair is kept
+      // like any other basic credential and reaches git through the environment.
+      const savedBasic = await plugin.call('/sources/repo/basic', {
+        method: 'POST', body: { user: 'alice', password: 's3cret' },
+      })
+      assert.equal(savedBasic.status, 200, savedBasic.text)
+      assert.equal(savedBasic.data.basicConfigured, true)
+      const switched = await plugin.call('/sources/repo', { method: 'POST', body: { auth: 'basic' } })
+      assert.equal(switched.status, 200, switched.text)
+      const checkedBasic = await plugin.call('/sources/repo/test', {
+        method: 'POST',
+        body: { type: 'obsidian', source: 'git', gitUrl: repo, gitRef: 'main', auth: 'basic' },
+      })
+      assert.equal(checkedBasic.status, 200, checkedBasic.text)
+      const basicState = await plugin.call('/sources/repo/state')
+      assert.equal(basicState.data.auth, 'basic')
+      assert.equal(basicState.data.basicConfigured, true)
+      assert.equal(basicState.data.tokenConfigured, false)
+
+      const started = await plugin.call('/sources/repo/import', {
+        method: 'POST', body: { full: true, locale: 'en' },
+      })
+      assert.equal(started.status, 200, started.text)
+      const job = await waitForJob(plugin, current => current.state !== 'running',
+        { path: '/sources/repo/job' })
+      assert.equal(job.state, 'done', JSON.stringify(job.error))
+      assert.equal(job.stats.added, 2)
+      const after = await plugin.call('/sources/repo/state')
+      assert.equal(after.data.locationLocked, true)
+
+      // A git mirror carries read-only object files; deleting the source must
+      // still remove its base, not leave a mirror in the knowledge-base home.
+      const removed = await plugin.call('/sources/repo/delete', { method: 'POST', body: {} })
+      assert.equal(removed.status, 200, removed.text)
+      assert.equal(existsSync(join(process.env.KB_DIR, 'repo')), false,
+        'deleting a git source removes its base and mirror')
+    } finally {
+      await plugin.close()
+    }
+  })
+})
+
 test('a Jira import can be stopped and leaves no stop marker behind', async () => {
   await withHome('jira-stop', async () => {
     const slow = await startJiraMock(['--delay', '1'])
@@ -1462,6 +1600,62 @@ test('a Jira import can be stopped and leaves no stop marker behind', async () =
       assert.equal(job.stats.deprecated, 0, 'a stopped run tombstones nothing')
       assert.equal(existsSync(join(process.env.KB_DIR, 'default', '.cancel')), false,
         'the stop request must not survive the run')
+    } finally {
+      await plugin.close()
+      slow.stop()
+    }
+  })
+})
+
+test('the source save route stores the schedule the page sends', async () => {
+  await withHome('schedule-save', async () => {
+    const plugin = await boot()
+    try {
+      const created = await plugin.call('/sources', {
+        method: 'POST',
+        body: {
+          id: 'vault', name: 'Vault', type: 'obsidian', source: 'folder',
+          vaultPath: 'C:\\vaults\\notes',
+        },
+      })
+      assert.equal(created.status, 200, created.text)
+      const nested = await plugin.call('/sources/vault', {
+        method: 'POST', body: { schedule: { incrementalDays: 3, fullDays: 9 } },
+      })
+      assert.equal(nested.status, 200, nested.text)
+      assert.deepEqual(nested.data.source.schedule, { incrementalDays: 3, fullDays: 9 })
+      // An older client sends the same counts at the top level.
+      const flat = await plugin.call('/sources/vault', {
+        method: 'POST', body: { incrementalDays: 1, fullDays: 2 },
+      })
+      assert.equal(flat.status, 200, flat.text)
+      assert.deepEqual(flat.data.source.schedule, { incrementalDays: 1, fullDays: 2 })
+    } finally {
+      await plugin.close()
+    }
+  })
+})
+
+test('two simultaneous import requests start only one run', async () => {
+  await withHome('import-race', async () => {
+    const slow = await startMock(['--delay', '1'])
+    const plugin = await boot()
+    try {
+      await plugin.call('/sources/default/token', { method: 'POST', body: { token: TOKEN } })
+      const configured = await plugin.call('/sources/default', {
+        method: 'POST',
+        body: { type: 'confluence', source: 'api', baseUrl: slow.url, spacesAll: true },
+      })
+      assert.equal(configured.status, 200, configured.text)
+      const [first, second] = await Promise.all([
+        plugin.call('/sources/default/import', { method: 'POST', body: { full: true } }),
+        plugin.call('/sources/default/import', { method: 'POST', body: { full: true } }),
+      ])
+      const statuses = [first.status, second.status].sort()
+      assert.deepEqual(statuses, [200, 400], `${first.text} / ${second.text}`)
+      const refused = first.status === 400 ? first : second
+      assert.equal(refused.data.error, 'import.busy')
+      await waitForJob(plugin, current => current.state !== 'running', { timeoutMs: 60_000 })
     } finally {
       await plugin.close()
       slow.stop()

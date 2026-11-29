@@ -1,10 +1,17 @@
 #!/usr/bin/env python3
-"""Confluence HTML export -> markdown knowledge base.
+"""External knowledge sources -> markdown knowledge base.
 
-Stdlib only. Commands:
+Confluence HTML export, Confluence REST API, Jira REST API 2 and Obsidian vaults
+(a local folder, or a git repository mirror) all land in one corpus through the
+same writer.
+
+Stdlib only (git is an external command, used only for an Obsidian git source).
+Commands:
   import  --zip FILE [--kb DIR] [--base-url URL] [--spaces KEYS] [--progress] [--dry-run]
-  inspect --zip FILE [--json]        validate an archive, list its spaces and pages
+  import  --kind obsidian --vault DIR [--kb DIR] [--spaces KEYS] [--progress] [--dry-run]
+  inspect --zip FILE | --vault DIR | --git URL [--ref REF] [--json]
   fetch   --url URL --token TOKEN [--spaces KEYS] [--since DATE] [--progress] [--save-zip FILE]
+  fetch   --kind obsidian --url GIT_URL [--ref REF] [--path SUBDIR] [--progress]
   index   [--kb DIR]
   search  QUERY... [--kb DIR] [-n 10] [--space S] [--status S]
   get     ID [--kb DIR]
@@ -40,6 +47,8 @@ import shutil
 import signal
 import sqlite3
 import ssl
+import stat
+import subprocess
 import sys
 import tempfile
 import threading
@@ -62,7 +71,7 @@ except Exception:
 # constants
 # --------------------------------------------------------------------------
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 
 VOID = {
     "area", "base", "br", "col", "embed", "hr", "img", "input", "link",
@@ -138,6 +147,27 @@ FM_PRESERVE = ("status", "owner", "review_after", "tags", "notes",
 GONE_NOTES = (
     "Source page no longer present in the export.",
     "Source issue no longer matches the query.",
+    "Source note no longer present in the vault.",
+)
+
+#: Folders an Obsidian vault treats as tooling, not as notes. `.obsidian` holds
+#: settings and plugins, `.trash` is the deleted bin, the rest belong to version
+#: control or other tools; none of them is a knowledge article.
+VAULT_SKIP_DIRS = {
+    ".obsidian", ".trash", ".git", ".hg", ".svn", ".stfolder", ".stversions",
+    "node_modules", "__pycache__", ".venv", "venv",
+}
+
+#: A note bigger than this is not a note: reading it would stall the import and
+#: the body would not fit a useful article. Such files are reported and skipped.
+VAULT_MAX_NOTE_BYTES = 8 * 1024 * 1024
+
+#: `[[target|alias]]`, `[[target#heading]]`, `![[image.png]]`, and the markdown
+#: `[text](path)` / `![alt](image.png "title")` form, in one pass so a rewritten
+#: wikilink is never read back as a markdown link.
+VAULT_LINK_RE = re.compile(
+    r"(?P<embed>!?)\[\[(?P<wiki>[^\]\n]+?)\]\]"
+    r"|(?P<bang>!?)\[(?P<text>[^\]\n]*)\]\(\s*(?P<href>[^()\s]+)(?:\s+\"(?P<title>[^\"]*)\")?\s*\)"
 )
 
 # bump when the search index layout or its text preprocessing changes
@@ -314,8 +344,11 @@ def fm_parse(text: str) -> tuple[dict, str]:
     head = text[3:end]
     body = text[end + 4:]
     data = {}
-    for line in head.splitlines():
-        line = line.strip()
+    lines = head.splitlines()
+    index = 0
+    while index < len(lines):
+        line = lines[index].strip()
+        index += 1
         if not line or line.startswith("#") or ":" not in line:
             continue
         k, v = line.split(":", 1)
@@ -332,6 +365,21 @@ def fm_parse(text: str) -> tuple[dict, str]:
                 data[k] = json.loads(v)
             except Exception:
                 data[k] = v.strip('"')
+        elif v == "":
+            # Obsidian writes lists in block form far more often than inline:
+            # `tags:` followed by `  - one` lines. Read them, or every tag is lost.
+            items = []
+            while index < len(lines):
+                item = lines[index].strip()
+                if not item:
+                    index += 1
+                    continue
+                match = re.match(r"^-\s+(.+)$", item)
+                if not match:
+                    break
+                items.append(match.group(1).strip().strip('"').strip("'"))
+                index += 1
+            data[k] = items if items else ""
         else:
             data[k] = v
     return data, body.lstrip("\n")
@@ -1028,7 +1076,13 @@ def slugify(text: str, limit: int = 70) -> str:
 def space_slug(name: str) -> str:
     s = re.sub(r"[^\w\s.-]", "", (name or "").lower(), flags=re.UNICODE)
     s = re.sub(r"[\s_.]+", "-", s).strip("-")
-    return s or "unsorted"
+    s = s or "unsorted"
+    # These two names are the base's own directories (raw input, attachments);
+    # a source with such a space would write articles where the index and the
+    # exporter never look.
+    if s in ("raw", "attachments"):
+        s = f"space-{s}"
+    return s
 
 
 def signal_counts(text: str) -> dict:
@@ -1158,6 +1212,30 @@ def fs_path(path: Path) -> str:
     if os.name == "nt" and len(text) > 240 and not text.startswith("\\\\?\\"):
         return "\\\\?\\" + os.path.abspath(text)
     return text
+
+
+def remove_tree(path: Path) -> None:
+    """Remove a tree even when git made its objects read-only.
+
+    Windows keeps a read-only attribute on `.git/objects` files, and `rmtree` then
+    fails with EPERM halfway through: a deleted source would leave its mirror in
+    the knowledge-base directory. Clear the attribute and retry per entry.
+    """
+    if not path.exists():
+        return
+
+    def force(func, target, _exc):
+        try:
+            # Add write permission instead of replacing the mode: a directory
+            # needs its execute bit, and replacing the mode with S_IWRITE alone
+            # would make it untraversable on POSIX.
+            current = os.stat(target).st_mode
+            os.chmod(target, current | stat.S_IWUSR | stat.S_IREAD)
+            func(target)
+        except OSError:
+            pass
+
+    shutil.rmtree(path, onerror=force)
 
 
 def extract_zip(zip_path: Path, dest: Path) -> Path:
@@ -1399,8 +1477,781 @@ def copy_export_attachments(root: Path, kb: Path) -> None:
                 shutil.copy2(src, dst)
 
 
-def write_pages(kb: Path, L: dict, pages, all_ids: set | None = None, *, partial: bool = False,
-                prev: dict | None = None, today: str = "", dry_run: bool = False,
+# --------------------------------------------------------------------------
+# Obsidian vault reader
+#
+# A vault is a folder of markdown notes. Notes are the pages, a top-level folder
+# is the space, the vault-relative path (without `.md`) is the id. The reader
+# fills the same page record Confluence and Jira fill, so diffing, tombstones,
+# frontmatter preservation and the search index work unchanged. What is specific
+# to Obsidian is the body: `[[wikilinks]]`, `![[embeds]]` and relative markdown
+# links point at other notes or at files in the vault, and the base holds neither
+# of them under the original path. They are resolved to articles of the same base
+# and copied into `attachments/<id>/`, exactly like a Confluence attachment.
+# --------------------------------------------------------------------------
+
+def stable_token(value: str, length: int = 10) -> str:
+    """A short, filesystem-safe token derived from a stable string."""
+    return hashlib.sha1(str(value).encode("utf-8")).hexdigest()[:length]
+
+
+def vault_space(rel_noext: str, vault_name: str) -> str:
+    """Top-level folder of a note is its space; a root note belongs to the vault."""
+    head, sep, _ = rel_noext.partition("/")
+    return head if sep else (vault_name or "vault")
+
+
+def vault_page_rel(space: str, title: str, pid: str) -> str:
+    """Stable article path for a vault note.
+
+    The id is the vault-relative path and may contain slashes, so the file name
+    keeps only a token for it: the title stays readable, the id lives in the
+    frontmatter and in the index.
+    """
+    return f"{space_slug(space)}/{slugify(title, 60)}--{stable_token(pid)}.md"
+
+
+def scan_vault(root: Path) -> tuple[list[tuple[Path, str]], list[tuple[Path, str]]]:
+    """Every markdown note and every other file of a vault.
+
+    Tooling folders (`.obsidian`, `.trash`, `.git`, …) and dot-entries are not
+    notes. Files are collected because a note may embed any of them.
+    """
+    notes: list[tuple[Path, str]] = []
+    files: list[tuple[Path, str]] = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(
+            name for name in dirnames
+            if not name.startswith(".") and name.lower() not in VAULT_SKIP_DIRS
+        )
+        for name in sorted(filenames):
+            if name.startswith("."):
+                continue
+            path = Path(dirpath) / name
+            try:
+                rel = path.relative_to(root).as_posix()
+            except ValueError:
+                continue
+            if name.lower().endswith(".md"):
+                notes.append((path, rel))
+            else:
+                files.append((path, rel))
+    return notes, files
+
+
+def note_title(fm: dict, body: str, stem: str) -> str:
+    """Frontmatter title, else the first heading, else the file name."""
+    raw = fm.get("title")
+    if isinstance(raw, (list, tuple)):
+        raw = raw[0] if raw else ""
+    title = re.sub(r"\s+", " ", str(raw or "")).strip()
+    if title:
+        return title
+    for line in body.splitlines():
+        match = re.match(r"^#{1,6}\s+(.+?)\s*#*\s*$", line)
+        if match:
+            return re.sub(r"\s+", " ", re.sub(r"[*_`]", "", match.group(1))).strip() or stem
+    return stem
+
+
+def note_date(fm: dict, fallback: str) -> str:
+    """The date the note says it was changed, else the source's own date."""
+    for key in ("updated", "modified", "last_modified", "lastmod", "updated_at",
+                "date", "created"):
+        value = fm.get(key)
+        if value in (None, ""):
+            continue
+        found = parse_date_text(str(value))
+        if found:
+            return found
+    return fallback
+
+
+def _note_list(fm: dict, keys: tuple[str, ...]) -> list[str]:
+    for key in keys:
+        if key not in fm:
+            continue
+        raw = fm.get(key)
+        values = raw if isinstance(raw, (list, tuple)) else re.split(r"[,\s]+", str(raw))
+        out: list[str] = []
+        for value in values:
+            text = str(value).strip().lstrip("#").strip()
+            if text and text not in out:
+                out.append(text)
+        if out:
+            return out[:50]
+    return []
+
+
+def read_vault_note(path: Path, rel: str, vault_name: str, fallback_date: str = "") -> dict:
+    """Read one note into the shared page record (body filled later by the links)."""
+    raw = path.read_text(encoding="utf-8-sig", errors="replace")
+    if len(raw.encode("utf-8", "replace")) > VAULT_MAX_NOTE_BYTES:
+        raise ValueError(f"note is larger than {VAULT_MAX_NOTE_BYTES // (1024 * 1024)} MB")
+    text = raw.replace("\r\n", "\n").replace("\r", "\n")
+    fm, body = fm_parse(text)
+    rel_noext = rel[:-3] if rel.lower().endswith(".md") else rel
+    title = note_title(fm, body, PurePosixPath(rel).stem)
+    default_date = fallback_date
+    if not default_date:
+        try:
+            default_date = dt.date.fromtimestamp(path.stat().st_mtime).isoformat()
+        except OSError:
+            default_date = ""
+    return {
+        "id": rel_noext,
+        "space": vault_space(rel_noext, vault_name),
+        "title": title,
+        "label": rel,
+        "url": "",
+        "source_updated": note_date(fm, default_date),
+        "tags": _note_list(fm, ("tags", "tag")),
+        "aliases": _note_list(fm, ("aliases", "alias")),
+        "body": body,
+        "rel": "",
+    }
+
+
+def _escape_label(text: str) -> str:
+    return str(text).replace("\\", "\\\\").replace("[", "\\[").replace("]", "\\]")
+
+
+def _relative_link(target_rel: str, article_rel: str) -> str:
+    start = posixpath.dirname(article_rel) or "."
+    return posixpath.relpath(target_rel, start)
+
+
+class VaultLinks:
+    """Resolve a note's links against the notes and files of one import.
+
+    Only the notes selected for this run are link targets: linking to a note the
+    base does not hold would create a dead link. Unresolved Obsidian markup is
+    left exactly as written, so an import never invents a destination.
+    """
+
+    def __init__(self, kb: Path, pages: list[dict], files: list[tuple[Path, str]],
+                 dry_run: bool = False):
+        self.kb = kb
+        self.dry_run = dry_run
+        self.by_path: dict[str, dict] = {}
+        self.by_name: dict[str, list[dict]] = {}
+        self.by_alias: dict[str, list[dict]] = {}
+        for page in pages:
+            self.by_path[page["id"].casefold()] = page
+            self.by_name.setdefault(
+                posixpath.basename(page["id"]).casefold(), []).append(page)
+            for alias in page.get("aliases", []):
+                self.by_alias.setdefault(str(alias).casefold(), []).append(page)
+        self.attachments: dict[str, tuple[Path, str]] = {}
+        self.attachments_by_name: dict[str, list[tuple[Path, str]]] = {}
+        for path, rel in files:
+            self.attachments[rel.casefold()] = (path, rel)
+            self.attachments_by_name.setdefault(
+                posixpath.basename(rel).casefold(), []).append((path, rel))
+        # Which vault file a copied attachment name came from: a second file with
+        # the same name is kept under a disambiguated name, not silently replaced.
+        self.copied: dict[tuple[str, str], str] = {}
+
+    def note(self, target: str) -> dict | None:
+        raw = urllib.parse.unquote(str(target).strip()).replace("\\", "/").lstrip("/")
+        if raw.lower().endswith(".md"):
+            raw = raw[:-3]
+        if not raw:
+            return None
+        page = self.by_path.get(raw.casefold())
+        if page is not None:
+            return page
+        parts = [part for part in raw.split("/") if part not in ("", ".", "..")]
+        stem = (parts[-1] if parts else raw).casefold()
+        candidates = self.by_name.get(stem, [])
+        if len(candidates) == 1:
+            return candidates[0]
+        suffix = "/" + raw.casefold()
+        matches = [page for page in candidates if page["id"].casefold().endswith(suffix)]
+        if len(matches) == 1:
+            return matches[0]
+        aliases = self.by_alias.get(raw.casefold(), [])
+        if len(aliases) == 1:
+            return aliases[0]
+        return None
+
+    def note_from(self, article_rel: str, target: str) -> dict | None:
+        """Resolve a relative markdown link from the note that carries it."""
+        raw = urllib.parse.unquote(str(target).split("#", 1)[0].strip())
+        if not raw or re.match(r"^[a-z][a-z0-9+.-]*:", raw, re.I):
+            return None
+        joined = posixpath.normpath(posixpath.join(posixpath.dirname(article_rel), raw))
+        if joined.startswith("../"):
+            return None
+        return self.note(joined)
+
+    def attachment(self, article_rel: str, target: str) -> tuple[Path, str] | None:
+        raw = urllib.parse.unquote(str(target).strip()).replace("\\", "/")
+        if re.match(r"^[a-z][a-z0-9+.-]*:", raw, re.I):
+            return None
+        raw = raw.lstrip("/")
+        candidates = [
+            posixpath.normpath(posixpath.join(posixpath.dirname(article_rel), raw)),
+            posixpath.normpath(raw),
+        ]
+        for candidate in candidates:
+            hit = self.attachments.get(candidate.casefold())
+            if hit is not None:
+                return hit
+        found = self.attachments_by_name.get(posixpath.basename(raw).casefold(), [])
+        if len(found) == 1:
+            return found[0]
+        matches = [item for item in found if item[1].casefold().endswith("/" + raw.casefold())]
+        return matches[0] if len(matches) == 1 else None
+
+    def attachment_url(self, page: dict, article_rel: str, src: Path,
+                       rel_name: str) -> str:
+        """Copy one embedded file into the base and return the link to it.
+
+        An empty string means the copy failed or this is a dry run; the caller
+        leaves the original Obsidian markup untouched, and one unreadable file
+        (a note open in Obsidian, a permission error) does not abort the vault.
+        """
+        token = stable_token(page["id"], 12)
+        name = safe_component(posixpath.basename(rel_name))
+        key = (token, name)
+        previous = self.copied.get(key)
+        if previous is not None and previous != rel_name:
+            # Two different vault files share a file name and one article embeds
+            # both: keep both files instead of letting the second overwrite.
+            name = f"{stable_token(rel_name, 8)}-{name}"
+        self.copied[(token, name)] = rel_name
+        target_rel = f"attachments/{token}/{name}"
+        dst = self.kb / target_rel
+        if self.dry_run:
+            return ""
+        try:
+            same = dst.exists() and dst.stat().st_size == src.stat().st_size
+        except OSError:
+            same = False
+        if not same:
+            try:
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, dst)
+            except OSError:
+                return ""
+        return _relative_link(target_rel, article_rel)
+
+    def render(self, page: dict) -> str:
+        """The note body with its links resolved and its embeds copied."""
+        article_rel = page["rel"]
+
+        def replace(match: re.Match) -> str:
+            wiki = match.group("wiki")
+            if wiki is not None:
+                raw = wiki.strip()
+                target, _, display = raw.partition("|")
+                display = display.strip()
+                base, _, anchor = target.partition("#")
+                base = base.strip()
+                if match.group("embed"):
+                    note = self.note(base)
+                    if note is not None:
+                        label = display or note["title"]
+                        return f"[{_escape_label(label)}]({_relative_link(note['rel'], article_rel)})"
+                    found = self.attachment(article_rel, base)
+                    if found is not None:
+                        url = self.attachment_url(page, article_rel, found[0], found[1])
+                        if not url:
+                            return match.group(0)
+                        label = display or posixpath.basename(found[1])
+                        return f"![{_escape_label(label)}]({url})"
+                    return match.group(0)
+                note = self.note(base)
+                if note is not None:
+                    label = display or note["title"]
+                    url = _relative_link(note["rel"], article_rel)
+                    if anchor and not anchor.startswith("^"):
+                        url += "#" + urllib.parse.quote(anchor, safe="")
+                    return f"[{_escape_label(label)}]({url})"
+                found = self.attachment(article_rel, base)
+                if found is not None:
+                    label = display or posixpath.basename(found[1])
+                    url = self.attachment_url(page, article_rel, found[0], found[1])
+                    if not url:
+                        return match.group(0)
+                    return f"[{_escape_label(label)}]({url})"
+                return match.group(0)
+
+            href = match.group("href")
+            note = self.note_from(article_rel, href)
+            if note is not None:
+                label = match.group("text") or note["title"]
+                return f"[{_escape_label(label)}]({_relative_link(note['rel'], article_rel)})"
+            found = self.attachment(article_rel, href)
+            if found is not None:
+                url = self.attachment_url(page, article_rel, found[0], found[1])
+                if not url:
+                    return match.group(0)
+                prefix = "!" if match.group("bang") else ""
+                return f"{prefix}[{match.group('text')}]({url})"
+            return match.group(0)
+
+        body = _link_outside_code(page["body"], replace)
+        return _drop_title_heading(body, page["title"])
+
+
+def _link_outside_code(text: str, callback) -> str:
+    """Apply link rewriting outside fenced blocks and inline code spans."""
+    lines: list[str] = []
+    fence: str = ""
+    for line in text.split("\n"):
+        match = re.match(r"^\s*(`{3,}|~{3,})", line)
+        if match:
+            marker = match.group(1)[0]
+            if not fence:
+                fence = marker
+            elif marker == fence:
+                fence = ""
+            lines.append(line)
+            continue
+        if fence:
+            lines.append(line)
+            continue
+        parts = re.split(r"(`+[^`\n]*?`+)", line)
+        lines.append("".join(
+            part if part.startswith("`") else VAULT_LINK_RE.sub(callback, part)
+            for part in parts
+        ))
+    return "\n".join(lines)
+
+
+def _drop_title_heading(body: str, title: str) -> str:
+    """A note whose first heading repeats the title gets one, not two."""
+    lines = body.split("\n")
+    index = next((i for i, line in enumerate(lines) if line.strip()), None)
+    if index is None:
+        return body
+    match = re.match(r"^#\s+(.+?)\s*#*\s*$", lines[index])
+    if not match:
+        return body
+    heading = re.sub(r"\s+", " ", re.sub(r"[*_`]", "", match.group(1))).strip()
+    if heading.casefold() != re.sub(r"\s+", " ", title).strip().casefold():
+        return body
+    rest = "\n".join(lines[:index] + lines[index + 1:]).strip()
+    if not rest:
+        # The heading is the whole note: dropping it would leave an empty article
+        # that the writer skips, and the note would silently disappear.
+        return body
+    del lines[index]
+    return "\n".join(lines).lstrip("\n")
+
+
+def import_vault_tree(kb: Path, L: dict, root: Path, *, vault_name: str,
+                      spaces_filter: str = "", progress: Progress | None = None,
+                      dry_run: bool = False, default_updated: str = "",
+                      page_url=None) -> int:
+    """Import one folder of markdown notes into a base.
+
+    Shared by the local-folder source and by a git repository after its mirror
+    is updated: both produce the same tree of notes, so the git path adds only
+    the transport and the source URL.
+    """
+    progress = progress or NO_PROGRESS
+    root = root.resolve()
+    notes, files = scan_vault(root)
+    if not notes:
+        print(f"error: no markdown notes found in {root}", file=sys.stderr)
+        return 3
+
+    progress.start(len(notes), vault_name)
+    pages: list[dict] = []
+    skipped: list[tuple[str, str]] = []
+    all_ids: set[str] = set()
+    for path, rel in notes:
+        if cancelled():
+            break
+        all_ids.add(rel[:-3])
+        try:
+            page = read_vault_note(path, rel, vault_name, default_updated)
+        except (OSError, ValueError) as exc:
+            skipped.append((rel, f"unreadable: {exc}"))
+            progress.tick()
+            continue
+        if page_url is not None:
+            page["url"] = page_url(rel, path)
+        pages.append(page)
+        progress.tick(page["space"])
+    progress.finish()
+
+    if cancelled():
+        clear_cancel_file()
+        print("cancelled while reading the vault: nothing was written", file=sys.stderr)
+        _empty_report()
+        return 3
+    if not pages:
+        print("error: none of the notes in the vault could be read", file=sys.stderr)
+        return 3
+
+    wanted = {item.strip().casefold() for item in (spaces_filter or "").split(",") if item.strip()}
+    if wanted:
+        selected = [page for page in pages if page["space"].casefold() in wanted]
+        if not selected:
+            print("error: none of the requested folders are present in the vault", file=sys.stderr)
+            return 3
+    else:
+        selected = pages
+
+    for page in selected:
+        page["rel"] = vault_page_rel(page["space"], page["title"], page["id"])
+    links = VaultLinks(kb, selected, files, dry_run=dry_run)
+    filtered = len(pages) - len(selected)
+
+    def rendered():
+        for page in selected:
+            if cancelled():
+                raise PartialStream()
+            page["body"] = links.render(page)
+            yield page
+
+    stats = write_pages(
+        kb, L, rendered(), all_ids,
+        today=dt.date.today().isoformat(), dry_run=dry_run, skipped=skipped,
+        filtered=filtered,
+        url_of=lambda p: p.get("url") or f"obsidian:{p['id']}",
+        gone_note="Source note no longer present in the vault.",
+    )
+    if cancelled():
+        clear_cancel_file()
+        print(f"cancelled: kept what was written ({stats.get('added', 0)} added, "
+              f"{stats.get('changed', 0)} changed)", file=sys.stderr)
+        return 3
+    return 0
+
+
+def cmd_import_vault(args) -> int:
+    if not str(getattr(args, "vault", "") or "").strip():
+        print("error: --vault is required for an Obsidian import", file=sys.stderr)
+        return 2
+    vault = Path(args.vault).expanduser()
+    if not vault.is_dir():
+        print(f"error: no such folder: {vault}", file=sys.stderr)
+        return 2
+    install_cancel_handler(getattr(args, "cancel_file", "") or None)
+    if cancelled():
+        clear_cancel_file()
+        print("cancelled before the vault was read", file=sys.stderr)
+        _empty_report()
+        return 3
+    progress = Progress(bool(getattr(args, "progress", False)))
+    kb = Path(args.kb).expanduser()
+    L = kb_layout(kb)
+    return import_vault_tree(
+        kb, L, vault,
+        vault_name=vault.name or "vault",
+        spaces_filter=getattr(args, "spaces", "") or "",
+        progress=progress,
+        dry_run=bool(args.dry_run),
+        page_url=lambda rel, path: path.resolve().as_uri(),
+    )
+
+
+# --------------------------------------------------------------------------
+# git mirror for an Obsidian source
+# --------------------------------------------------------------------------
+
+class GitError(RuntimeError):
+    """A git failure with a stable code the settings page can localize."""
+
+    def __init__(self, code: str, detail: str = "") -> None:
+        super().__init__(detail or code)
+        self.code = code
+        self.detail = detail
+
+
+def git_executable() -> str:
+    found = shutil.which("git")
+    if not found:
+        raise GitError("git-missing",
+                       "git is not installed or not on PATH; a local vault needs none")
+    return found
+
+
+def git_env(token: str = "", user: str = "", password: str = "") -> dict:
+    """Environment for one git command: no prompts, and a secret never in argv.
+
+    A token or a login/password pair travels as an ephemeral `http.extraHeader`
+    configuration entry: git reads `GIT_CONFIG_*` from the environment, so the
+    secret is not visible in a process list the way `-c http.extraHeader=…` would
+    be. HTTPS remotes use it; an SSH remote uses the user's own key and needs
+    neither. The pair wins over a token when both are present.
+    """
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "never"}
+    for key in list(env):
+        if key.startswith("GIT_CONFIG_KEY_") or key.startswith("GIT_CONFIG_VALUE_"):
+            env.pop(key, None)
+    env.pop("GIT_CONFIG_COUNT", None)
+    if user and password:
+        secret = f"{user}:{password}"
+    elif token:
+        # GitHub's convention; GitLab and Gitea accept it as well.
+        secret = f"x-access-token:{token}"
+    else:
+        return env
+    basic = base64.b64encode(secret.encode("utf-8")).decode("ascii")
+    env.update({
+        "GIT_CONFIG_COUNT": "1",
+        "GIT_CONFIG_KEY_0": "http.extraHeader",
+        "GIT_CONFIG_VALUE_0": f"Authorization: Basic {basic}",
+    })
+    return env
+
+
+def _git_error(code: str, proc: subprocess.CompletedProcess) -> GitError:
+    detail = (proc.stderr or proc.stdout or "").strip()
+    lowered = detail.lower()
+    if code == "git-failed":
+        if ("authentication failed" in lowered or "could not read username" in lowered
+                or "invalid username or password" in lowered or "403" in lowered
+                or "access denied" in lowered):
+            code = "git-auth"
+        elif ("repository not found" in lowered or "not found" in lowered
+              or "404" in lowered):
+            code = "git-not-found"
+        elif ("could not resolve host" in lowered or "connection" in lowered
+              or "timed out" in lowered or "network" in lowered):
+            code = "git-network"
+    return GitError(code, detail[-600:])
+
+
+GIT_HELPER_RE = re.compile(r"^[a-z][a-z0-9+.-]*::", re.I)
+
+
+def git_url_error(url: str) -> str:
+    """A stable code when a repository address is not one, else an empty string.
+
+    The Host has the same rule; the engine repeats it because the documented CLI
+    must not be a way to reach `git` transport helpers (`ext::sh -c …`), which
+    execute the command they name.
+    """
+    text = str(url or "").strip()
+    if not text:
+        return "git-url"
+    if text.startswith("-") or re.search(r"[\x00-\x1f]", text):
+        return "git-invalid"
+    if GIT_HELPER_RE.match(text):
+        return "git-invalid"
+    if "://" in text:
+        scheme = text.split("://", 1)[0].lower()
+        if scheme not in ("http", "https", "ssh", "git", "file"):
+            return "git-scheme"
+    return ""
+
+
+def git_ref_error(ref: str) -> str:
+    """Reject a ref git would read as an option or a control-character trick."""
+    text = str(ref or "")
+    if text.startswith("-") or re.search(r"[\x00-\x1f]", text):
+        return "git-ref-invalid"
+    return ""
+
+
+def git_subdir_error(subdir: str) -> str:
+    text = str(subdir or "").replace("\\", "/")
+    if text.startswith("-") or any(part == ".." for part in text.split("/")):
+        return "git-path-invalid"
+    return ""
+
+
+def run_git(args: list[str], *, token: str = "", user: str = "", password: str = "",
+            cwd: Path | None = None, timeout: int = 900) -> subprocess.CompletedProcess:
+    env = git_env(token, user, password)
+    command = [git_executable(), *args]
+    try:
+        return subprocess.run(
+            command, cwd=str(cwd) if cwd else None, env=env,
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise GitError("git-network", f"git did not answer within {timeout} s: {exc}") from exc
+    except OSError as exc:
+        raise GitError("git-missing", str(exc)) from exc
+
+
+def sync_git_mirror(url: str, ref: str, dest: Path, token: str = "",
+                    user: str = "", password: str = "") -> None:
+    """Clone or refresh a shallow mirror of one repository.
+
+    A shallow clone is enough to read the vault and keeps a large history out of
+    the way; a later run fetches the same ref and resets, so a force-push is
+    picked up instead of failing the pull. The clone lands in a temporary folder
+    first: an interrupted first run must not leave a half repository that the
+    next run mistakes for a usable mirror.
+    """
+    tmp = dest.with_name(dest.name + ".tmp")
+    reset = ["reset", "--hard", "FETCH_HEAD"]
+    if (dest / ".git").is_dir():
+        steps = [["remote", "set-url", "origin", url]]
+        if ref:
+            steps.append(["fetch", "--depth", "1", "--no-tags", "origin", ref])
+        else:
+            steps.append(["fetch", "--depth", "1", "--no-tags", "origin"])
+        for step in steps:
+            proc = run_git(["-C", str(dest), *step], token=token, user=user, password=password)
+            if proc.returncode != 0:
+                raise _git_error("git-failed", proc)
+        proc = run_git(["-C", str(dest), *reset], token=token, user=user, password=password)
+        if proc.returncode != 0:
+            raise _git_error("git-failed", proc)
+        # Removed files must disappear from the mirror too; ignored files (the
+        # vault's own `.obsidian`, for one) are not read and may stay.
+        run_git(["-C", str(dest), "clean", "-fdq"], token=token, user=user, password=password)
+        return
+    if tmp.exists():
+        remove_tree(tmp)
+    command = ["clone", "--depth", "1", "--no-tags", "--single-branch"]
+    if ref:
+        command += ["--branch", ref]
+    command += [url, str(tmp)]
+    proc = run_git(command, token=token, user=user, password=password)
+    if proc.returncode != 0:
+        remove_tree(tmp)
+        raise _git_error("git-failed", proc)
+    if dest.exists():
+        remove_tree(dest)
+    tmp.replace(dest)
+
+
+def git_head_date(repo: Path) -> str:
+    """The commit date of the checked-out revision: the vault's own update date."""
+    proc = run_git(["-C", str(repo), "log", "-1", "--format=%cs"], timeout=120)
+    if proc.returncode == 0:
+        found = parse_date_text(proc.stdout.strip())
+        if found:
+            return found
+    return ""
+
+
+def git_web_base(url: str) -> str:
+    """A browser address for a repository URL, or the URL itself when unknown."""
+    text = str(url or "").strip()
+    if text.startswith("git@"):
+        host, _, path = text[4:].partition(":")
+        text = f"https://{host}/{path}"
+    elif text.startswith("ssh://"):
+        parsed = urllib.parse.urlparse(text)
+        text = f"https://{parsed.hostname or ''}{parsed.path}"
+    text = re.sub(r"\.git$", "", text).rstrip("/")
+    return text
+
+
+def git_blob_url(url: str, ref: str, rel_path: str) -> str:
+    """A clickable address of one file in a hosted repository, when known."""
+    base = git_web_base(url)
+    parsed = urllib.parse.urlparse(base)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return base
+    host = parsed.netloc.lower()
+    ref_part = urllib.parse.quote(ref or "HEAD", safe="/")
+    path_part = urllib.parse.quote(rel_path.replace("\\", "/").lstrip("/"), safe="/")
+    # Keep the host rules identical to plugin/lib/core.js: the engine writes
+    # source_url into frontmatter, the Host recomputes the same address for the
+    # `source=` line, and a disagreement shows up as a broken link.
+    if host == "github.com" or host.endswith(".github.com"):
+        return f"{base}/blob/{ref_part}/{path_part}"
+    if "gitlab" in host:
+        return f"{base}/-/blob/{ref_part}/{path_part}"
+    if host == "bitbucket.org" or host.endswith(".bitbucket.org"):
+        return f"{base}/src/{ref_part}/{path_part}"
+    if host == "codeberg.org" or host.endswith(".codeberg.org") or "gitea" in host:
+        return f"{base}/src/branch/{ref_part}/{path_part}"
+    return base
+
+
+def cmd_fetch_obsidian(args) -> int:
+    """Import an Obsidian vault that lives in a git repository."""
+    url = str(args.url or "").strip()
+    if not url:
+        print("error: --url is required (the git repository address)", file=sys.stderr)
+        return 2
+    url_error = git_url_error(url)
+    if url_error:
+        print(f"error: {url_error}: not a repository address: {url}", file=sys.stderr)
+        return 2
+    ref = str(args.ref or "")
+    ref_error = git_ref_error(ref)
+    if ref_error:
+        print(f"error: {ref_error}: a branch or tag cannot start with '-': {ref}",
+              file=sys.stderr)
+        return 2
+    subdir = str(getattr(args, "path", "") or "").strip().replace("\\", "/").strip("/")
+    subdir_error = git_subdir_error(subdir)
+    if subdir_error:
+        print(f"error: {subdir_error}: the subfolder must stay inside the repository: {subdir}",
+              file=sys.stderr)
+        return 2
+    token = args.token or os.environ.get("OBSIDIAN_GIT_TOKEN", "")
+    user = args.user or os.environ.get("OBSIDIAN_GIT_USER", "")
+    password = args.password or os.environ.get("OBSIDIAN_GIT_PASSWORD", "")
+    install_cancel_handler(getattr(args, "cancel_file", "") or None)
+    if cancelled():
+        clear_cancel_file()
+        print("cancelled before the repository was read", file=sys.stderr)
+        _empty_report()
+        return 3
+
+    kb = Path(args.kb).expanduser()
+    L = kb_layout(kb)
+    mirror = L["raw"] / "git"
+    try:
+        git_executable()
+        refresh = bool((mirror / ".git").is_dir())
+        print(f"git: {'updating' if refresh else 'cloning'} {git_web_base(url)}"
+              + (f" ({ref})" if ref else ""), file=sys.stderr, flush=True)
+        sync_git_mirror(url, ref, mirror, token, user, password)
+    except GitError as exc:
+        print(f"error: {exc.code}: {exc.detail or exc}", file=sys.stderr)
+        return 2
+
+    if cancelled():
+        clear_cancel_file()
+        print("cancelled after the repository was updated: nothing was written",
+              file=sys.stderr)
+        _empty_report()
+        return 3
+
+    root = mirror
+    if subdir:
+        candidate = (mirror / subdir).resolve()
+        try:
+            candidate.relative_to(mirror.resolve())
+        except ValueError:
+            print(f"error: --path leaves the repository: {subdir}", file=sys.stderr)
+            return 2
+        if not candidate.is_dir():
+            print(f"error: no such folder in the repository: {subdir}", file=sys.stderr)
+            return 2
+        root = candidate
+
+    vault_name = (posixpath.basename(subdir) if subdir
+                  else (posixpath.basename(git_web_base(url).replace("\\", "/")) or "vault"))
+    head_date = git_head_date(mirror)
+    ref_label = str(args.ref or "") or "HEAD"
+    prefix = f"{subdir}/" if subdir else ""
+
+    def page_url(rel: str, _path: Path) -> str:
+        return git_blob_url(url, ref_label, prefix + rel)
+
+    progress = Progress(bool(getattr(args, "progress", False)))
+    code = import_vault_tree(
+        kb, L, root,
+        vault_name=vault_name,
+        spaces_filter=getattr(args, "spaces", "") or "",
+        progress=progress,
+        dry_run=bool(args.dry_run),
+        default_updated=head_date,
+        page_url=page_url,
+    )
+    return code
+
+
+def write_pages(kb: Path, L: dict, pages, all_ids: set | None = None, *, partial: bool = False,                prev: dict | None = None, today: str = "", dry_run: bool = False,
                 skipped: list | None = None, filtered: int = 0, url_of=None,
                 gone_note: str = "Source page no longer present in the export.") -> dict:
     """Write page records into a base: diff, frontmatter, manifest, index.
@@ -1507,14 +2358,10 @@ def write_pages(kb: Path, L: dict, pages, all_ids: set | None = None, *, partial
                         keep[k] = fm[k]
 
             # Keep exactly one file for this page id. The old path of this id is a
-            # rename, not a twin: it is skipped here and removed after the move.
+            # rename, not a twin: it is skipped here and removed after the new
+            # file is safely written.
             if not dry_run:
                 drop_stale_twins(p["id"], out_path, old_path)
-                if existing and old_path and existing != out_path and old_path.exists() and old_path != out_path:
-                    try:
-                        old_path.unlink()
-                    except OSError:
-                        pass
 
             same = old is not None and old.get("hash") == digest and out_path.exists()
             if same:
@@ -1565,6 +2412,10 @@ def write_pages(kb: Path, L: dict, pages, all_ids: set | None = None, *, partial
             }
             if keep.get("tags"):
                 fm["tags"] = keep["tags"]
+            elif p.get("tags"):
+                # A source that carries its own tags (an Obsidian note) seeds the
+                # field; a hand-edited list in the article still wins on reimport.
+                fm["tags"] = p["tags"]
             if keep.get("volatile"):
                 fm["volatile"] = keep["volatile"]
             elif status != "deprecated":
@@ -1578,6 +2429,13 @@ def write_pages(kb: Path, L: dict, pages, all_ids: set | None = None, *, partial
             if not dry_run:
                 out_path.parent.mkdir(parents=True, exist_ok=True)
                 out_path.write_text(fm_dump(fm) + "\n\n" + body + "\n", encoding="utf-8")
+                if old_path and old_path != out_path and old_path.exists():
+                    # Only now is the rename safe: a write failure above must
+                    # leave the previous article in place.
+                    try:
+                        old_path.unlink()
+                    except OSError:
+                        pass
 
             prev[p["id"]] = {
                 "id": p["id"], "title": p["title"], "space": p["space"], "path": rel,
@@ -1602,8 +2460,14 @@ def write_pages(kb: Path, L: dict, pages, all_ids: set | None = None, *, partial
             for pid, row in before.items():
                 if pid in known:
                     continue
-                fpath = kb / row.get("path", "")
-                if fpath.exists():
+                rel = str(row.get("path") or "")
+                if not rel:
+                    # A hand-edited or recovered manifest may lack the path; the
+                    # base directory itself is not an article and must not abort
+                    # the tombstone pass.
+                    continue
+                fpath = kb / rel
+                if fpath.is_file():
                     fm, body = fm_parse(fpath.read_text(encoding="utf-8"))
                     if fm.get("status") != "deprecated":
                         fm["status"] = "deprecated"
@@ -1630,8 +2494,13 @@ def write_pages(kb: Path, L: dict, pages, all_ids: set | None = None, *, partial
 
 
 def cmd_import(args) -> int:
+    if getattr(args, "kind", "confluence") == "obsidian":
+        return cmd_import_vault(args)
     kb = Path(args.kb).expanduser()
     L = kb_layout(kb)
+    if not getattr(args, "zip", ""):
+        print("error: --zip is required for a Confluence export", file=sys.stderr)
+        return 2
     zip_path = Path(args.zip)
     if not zip_path.exists():
         print(f"error: no such archive: {zip_path}", file=sys.stderr)
@@ -1642,7 +2511,7 @@ def cmd_import(args) -> int:
     digest = hashlib.sha1(zip_path.read_bytes()).hexdigest()[:8]
     raw_dir = L["raw"] / f"{stamp}-{digest}"
     if raw_dir.exists():          # same archive re-imported: start clean
-        shutil.rmtree(raw_dir)
+        remove_tree(raw_dir)
     extract_zip(zip_path, raw_dir)
     root = export_root(raw_dir)
     space_key, space_name = export_space(root)
@@ -1678,7 +2547,8 @@ def cmd_import(args) -> int:
         p["rel"] = page_rel(p["space"], p["title"], p["id"])
         id_map[p["id"]] = p["rel"]
 
-    copy_export_attachments(root, kb)
+    if not args.dry_run:
+        copy_export_attachments(root, kb)
 
     for p in selected_pages:
         p["body"] = export_page_body(p, id_map)
@@ -1734,7 +2604,11 @@ def iter_articles(kb: Path):
     for md in kb.rglob("*.md"):
         if md.name in ("INDEX.md", "README.md"):
             continue
-        if "raw" in md.parts or "attachments" in md.parts:
+        # Compare the path inside the base, not the absolute one: a base may
+        # itself live under a directory called `raw`, and its articles are still
+        # articles.
+        rel = md.relative_to(kb)
+        if rel.parts and rel.parts[0] in ("raw", "attachments"):
             continue
         yield md
 
@@ -3007,8 +3881,11 @@ def _drop_spool(spool: Path) -> None:
 
 
 def cmd_fetch(args) -> int:
-    if getattr(args, "kind", "confluence") == "jira":
+    kind = getattr(args, "kind", "confluence")
+    if kind == "jira":
         return cmd_fetch_jira(args)
+    if kind == "obsidian":
+        return cmd_fetch_obsidian(args)
     return cmd_fetch_confluence(args)
 
 
@@ -3101,6 +3978,146 @@ SPACE_META_RE = re.compile(
 
 
 def cmd_inspect(args) -> int:
+    if getattr(args, "vault", ""):
+        return _inspect_vault(args)
+    if getattr(args, "git", ""):
+        return _inspect_git(args)
+    if not getattr(args, "zip", ""):
+        payload = {"ok": False, "code": "file-missing",
+                   "message": "pass --zip, --vault or --git"}
+        if getattr(args, "json", False):
+            print(json.dumps(payload, ensure_ascii=False), flush=True)
+        else:
+            print("error: pass --zip, --vault or --git", file=sys.stderr)
+        return 2
+    return _inspect_zip(args)
+
+
+def _inspect_vault(args) -> int:
+    """Report what a local Obsidian folder holds, without touching a base."""
+    root = Path(args.vault).expanduser()
+    payload: dict = {"ok": False, "source": "obsidian", "mode": "folder", "path": str(root)}
+
+    def fail(code: str, message: str) -> int:
+        payload.update({"ok": False, "code": code, "message": message})
+        if args.json:
+            print(json.dumps(payload, ensure_ascii=False), flush=True)
+        else:
+            print(f"error: {message}", file=sys.stderr)
+        return 2
+
+    if not root.exists():
+        return fail("vault-missing", f"no such folder: {root}")
+    if not root.is_dir():
+        return fail("vault-not-dir", f"not a folder: {root}")
+    try:
+        notes, files = scan_vault(root)
+    except OSError as exc:
+        return fail("vault-unreadable", f"cannot read {root}: {exc}")
+    if not notes:
+        return fail("vault-no-notes", f"no markdown notes found in {root}")
+
+    spaces: dict[str, int] = {}
+    total_bytes = 0
+    for path, rel in notes:
+        rel_noext = rel[:-3]
+        space = vault_space(rel_noext, root.name or "vault")
+        spaces[space] = spaces.get(space, 0) + 1
+        try:
+            total_bytes += path.stat().st_size
+        except OSError:
+            pass
+    payload.update({
+        "ok": True,
+        "code": "",
+        "notes": len(notes),
+        "files": len(files),
+        "bytes": total_bytes,
+        "spaces": [{"key": name, "name": name, "pages": count}
+                   for name, count in sorted(spaces.items(), key=lambda row: row[0].lower())],
+    })
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False), flush=True)
+    else:
+        print(f"folder: {root}")
+        print(f"notes:  {payload['notes']}")
+        for row in payload["spaces"]:
+            print(f"  {row['key']:<20} {row['pages']} notes")
+    return 0
+
+
+def _inspect_git(args) -> int:
+    """Check a git remote and list its branches and tags, writing nothing.
+
+    A full shallow clone for a page count would make "check" as slow as an
+    import; `ls-remote` proves the address, the credentials and the ref, and the
+    import itself reports the notes.
+    """
+    url = str(args.git or "").strip()
+    token = (getattr(args, "token", "") or os.environ.get("OBSIDIAN_GIT_TOKEN", ""))
+    user = getattr(args, "user", "") or os.environ.get("OBSIDIAN_GIT_USER", "")
+    password = getattr(args, "password", "") or os.environ.get("OBSIDIAN_GIT_PASSWORD", "")
+    payload: dict = {"ok": False, "source": "obsidian", "mode": "git", "url": url}
+
+    def fail(code: str, message: str) -> int:
+        payload.update({"ok": False, "code": code, "message": message})
+        if args.json:
+            print(json.dumps(payload, ensure_ascii=False), flush=True)
+        else:
+            print(f"error: {message}", file=sys.stderr)
+        return 2
+
+    if not url:
+        return fail("git-url", "no repository address")
+    url_error = git_url_error(url)
+    if url_error:
+        return fail(url_error, "not a repository address")
+    wanted = str(getattr(args, "ref", "") or "").strip()
+    ref_error = git_ref_error(wanted)
+    if ref_error:
+        return fail(ref_error, "a branch or tag cannot start with '-'")
+    try:
+        git_executable()
+        proc = run_git(["ls-remote", "--heads", "--tags", url], token=token,
+                       user=user, password=password, timeout=120)
+    except GitError as exc:
+        return fail(exc.code, exc.detail or str(exc))
+    if proc.returncode != 0:
+        error = _git_error("git-failed", proc)
+        return fail(error.code, error.detail or str(error))
+
+    refs: list[dict] = []
+    for line in (proc.stdout or "").splitlines():
+        sha, _, name = line.partition("\t")
+        if not name or name == "HEAD":
+            continue
+        if name.startswith("refs/heads/"):
+            refs.append({"name": name[len("refs/heads/"):], "type": "branch", "sha": sha})
+        elif name.startswith("refs/tags/") and not name.endswith("^{}"):
+            refs.append({"name": name[len("refs/tags/"):], "type": "tag", "sha": sha})
+    refs.sort(key=lambda row: (row["type"] != "branch", row["name"].lower()))
+    branches = [row["name"] for row in refs if row["type"] == "branch"]
+    if wanted and wanted not in {row["name"] for row in refs}:
+        # The clone path uses `git clone --branch`, which takes a branch or tag,
+        # not an arbitrary commit. Rejecting a SHA here keeps "Check" honest.
+        return fail("git-ref-missing", f"the repository has no branch or tag named {wanted}")
+    default = "main" if "main" in branches else ("master" if "master" in branches
+                                                 else (branches[0] if branches else ""))
+    payload.update({
+        "ok": True, "code": "", "refs": refs, "branches": branches,
+        "tags": [row["name"] for row in refs if row["type"] == "tag"],
+        "defaultRef": wanted or default,
+    })
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False), flush=True)
+    else:
+        print(f"repository: {git_web_base(url)}")
+        for row in refs:
+            print(f"  {row['type']:<7} {row['name']}")
+    return 0
+
+
+def _inspect_zip(args) -> int:
     """Report what an export archive holds without touching a knowledge base.
 
     Backs the settings page's "check file" action: the same checks the importer
@@ -3206,34 +4223,52 @@ def main(argv=None) -> int:
     ap.add_argument("--version", action="version", version=f"kb.py {VERSION}")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    p = sub.add_parser("import", help="import a Confluence HTML export zip")
-    p.add_argument("--zip", required=True)
+    p = sub.add_parser("import", help="import a Confluence HTML export or an Obsidian folder")
+    p.add_argument("--kind", default="confluence", choices=["confluence", "obsidian"],
+                   help="what to import: a Confluence export zip, or a folder of markdown notes")
+    p.add_argument("--zip", default="", help="Confluence HTML export archive")
+    p.add_argument("--vault", default="", help="Obsidian: folder of markdown notes")
     p.add_argument("--base-url", default="", help="Confluence base URL for source links")
-    p.add_argument("--spaces", default="", help="comma-separated space keys or names to import")
+    p.add_argument("--spaces", default="",
+                   help="comma-separated space keys (Confluence) or top-level folders (Obsidian)")
     p.add_argument("--progress", action="store_true",
                    help="print PROGRESS <done>/<total> <space> lines to stderr")
+    p.add_argument("--cancel-file", default="",
+                   help="stop when this file appears (the Host's cross-platform stop)")
     p.add_argument("--dry-run", action="store_true")
     p.set_defaults(func=cmd_import)
 
-    p = sub.add_parser("inspect", help="validate an export archive and list its spaces")
-    p.add_argument("--zip", required=True)
+    p = sub.add_parser("inspect", help="validate a source without importing it")
+    p.add_argument("--zip", default="", help="Confluence HTML export archive")
+    p.add_argument("--vault", default="", help="Obsidian: folder of markdown notes")
+    p.add_argument("--git", default="", help="Obsidian: git repository address")
+    p.add_argument("--ref", default="", help="git branch or tag to check")
+    p.add_argument("--token", default="", help="git token (or OBSIDIAN_GIT_TOKEN)")
+    p.add_argument("--user", default="", help="git HTTPS user (or OBSIDIAN_GIT_USER)")
+    p.add_argument("--password", default="", help="git HTTPS password (or OBSIDIAN_GIT_PASSWORD)")
     p.add_argument("--json", action="store_true", help="machine-readable result on stdout")
     p.set_defaults(func=cmd_inspect)
 
-    p = sub.add_parser("fetch", help="import from a REST API (Confluence Server/Data Center or Jira)")
-    p.add_argument("--kind", default="confluence", choices=["confluence", "jira"],
-                   help="which REST API to talk to (default: confluence)")
-    p.add_argument("--url", required=True, help="base URL, e.g. https://confluence.example.local")
+    p = sub.add_parser("fetch", help="import from a REST API or a git repository")
+    p.add_argument("--kind", default="confluence", choices=["confluence", "jira", "obsidian"],
+                   help="which source to pull (default: confluence)")
+    p.add_argument("--url", required=True,
+                   help="base URL (Confluence/Jira) or repository address (Obsidian)")
     p.add_argument("--jql", default="", help="Jira: extra JQL criteria; the ORDER BY is replaced")
-    p.add_argument("--token", default="", help="Personal Access Token (or CONFLUENCE_TOKEN)")
-    p.add_argument("--user", default="", help="basic auth user (older servers without PAT)")
-    p.add_argument("--password", default="", help="basic auth password (or CONFLUENCE_PASSWORD)")
+    p.add_argument("--token", default="", help="Personal Access Token or git token")
+    p.add_argument("--user", default="",
+                   help="basic auth or git HTTPS user (or OBSIDIAN_GIT_USER)")
+    p.add_argument("--password", default="",
+                   help="basic auth or git HTTPS password (or CONFLUENCE_PASSWORD / "
+                        "OBSIDIAN_GIT_PASSWORD)")
     p.add_argument("--spaces", default="",
                    help="Confluence: comma-separated space keys (default: all visible); "
-                        "Jira: comma-separated project keys")
+                        "Jira: comma-separated project keys; Obsidian: top-level folders")
     p.add_argument("--space-type", default="global", choices=["global", "personal", "all"])
     p.add_argument("--since", default="", help="only pages or issues changed after this date (YYYY-MM-DD)")
     p.add_argument("--no-attachments", action="store_true", help="skip attachment downloads")
+    p.add_argument("--ref", default="", help="Obsidian git: branch or tag (default: repository HEAD)")
+    p.add_argument("--path", default="", help="Obsidian git: subfolder of the repository to import")
     p.add_argument("--cancel-file", default="",
                    help="stop when this file appears (the Host's cross-platform stop)")
     p.add_argument("--save-zip", default="", help="keep the generated export archive here")

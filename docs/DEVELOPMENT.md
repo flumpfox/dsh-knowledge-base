@@ -17,7 +17,7 @@ running it against a live profile.
 | Path | What it is |
 |---|---|
 | `engine/kb.py` | the engine: import, fetch, search, audit, export/import of a base |
-| `engine/tests/` | fixtures, Confluence and Jira mocks, the end-to-end engine cases |
+| `engine/tests/` | fixtures, Confluence/Jira/git-HTTP mocks, the end-to-end engine cases |
 | `plugin/` | the DSH bundle: tools, routes, settings page, locales |
 | `skill/` | the skill installed into `~/.dsh/skills/knowledge-base` |
 | `tools/` | repository scripts: tests, packaging, the secret check |
@@ -32,13 +32,15 @@ npm run test:engine       # engine only
 npm run test:plugin       # plugin only
 npm run test:tools        # repository tooling only
 npm run check-skill       # does the installed skill copy match this checkout?
-npm run pack              # build dist/dsh-knowledge-base-<version>.tgz
+npm run pack              # build dist/flumpfox-dsh-knowledge-base-<version>.tgz
 npm run check-secrets     # scan tracked files and the package
 ```
 
 The plugin tests spawn the real engine and the mock, so they need Python. They isolate themselves
 with `KB_DIR` (a temporary home) and never touch `~/.dsh/kb`; the engine tests use `KB_HOME` or an
-explicit `--kb`.
+explicit `--kb`. The Obsidian git cases create a local repository and skip themselves when `git` is
+not on `PATH`; they leave read-only git objects under `engine/tests/_work`, whose reset is tolerant
+of that on Windows.
 
 **The installed skill copy.** The plugin resolves the engine in this order: `KB_ENGINE`,
 `~/.dsh/skills/knowledge-base/scripts/kb.py`, then the copy in this checkout. On a machine where the
@@ -74,8 +76,10 @@ one directory per source and `exports/`.
   failures.
 - `GET /x-knowledge-base/sources` and `/sources/<id>/state` describe the registry and the source;
   `lastRejectedWrite` explains a refused cross-origin write.
-- An import's `job` carries the last 40 engine lines; `kb.py --version` identifies the engine, and
-  `kb.py inspect --zip` validates an export without touching a base.
+- An import's `job` carries the last 200 engine lines; `kb.py --version` identifies the engine, and
+  `kb.py inspect --zip` validates an export without touching a base; `inspect --vault DIR` and
+`inspect --git URL` do the same for an Obsidian folder or repository (the git check is
+`git ls-remote`, so it needs the network but never clones).
 - A source's base directory can be checked directly: `kb.py --kb <dir> stats` and
   `kb.py --kb <dir> search "term"`.
 
@@ -85,9 +89,12 @@ one directory per source and `exports/`.
    (`VERSION`, then copy the file to `skill/scripts/kb.py`), both README badges and both
    changelogs; `npm run check-skill` proves the two engine copies agree.
 2. `npm test` and `npm run check-secrets` must be green.
-3. Tag `vX.Y.Z` in the private repository; the release workflow builds the `.tgz`, `skill.zip`
-   and `SHA256SUMS` and attaches them to the GitHub Release.
-4. Install the release on a clean profile before announcing it.
+3. Tag `vX.Y.Z` in the private repository.
+4. Publish the snapshot: `node private/tools/publish.mjs --tag vX.Y.Z` writes the tag's tracked
+   files (without `private/`) into the public working copy; push `main` and the tag there. The
+   public release workflow on that tag builds the `.tgz`, `skill.zip` and `SHA256SUMS` and attaches
+   them to the GitHub Release, which is what users download.
+5. Install the release on a clean profile before announcing it.
 
 ## Restoring on a new machine
 

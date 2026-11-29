@@ -2,9 +2,9 @@
 
 Russian translation: [README.ru.md](README.ru.md).
 
-Confluence (HTML export or REST API) and Jira (REST API 2 with JQL) → markdown knowledge base with
-provenance. This is the CLI half: the DSH plugin
-(`../plugin`) drives it, the skill (`../skill`) wraps it for `~/.dsh/skills`, and both read the
+Confluence (HTML export or REST API), Jira (REST API 2 with JQL) and an Obsidian vault (a local
+folder or a git repository) → markdown knowledge base with provenance. This is the CLI half: the DSH
+plugin (`../plugin`) drives it, the skill (`../skill`) wraps it for `~/.dsh/skills`, and both read the
 same corpus layout.
 
 The point is not "convert HTML to markdown". The point is that wiki content silently goes stale,
@@ -13,10 +13,11 @@ so every article carries where it came from, when it changed, and whether it is 
 ```
 engine/
   kb.py                  the CLI (stdlib only, no dependencies)
-  tests/run_tests.py     30 end-to-end cases
+  tests/run_tests.py     end-to-end cases for all three sources
   tests/make_fixture.py  synthetic exports (incl. a ':' attachment and duplicate ids)
   tests/mock_confluence.py  Confluence 8.x REST mock (Bearer/Basic, paging, CQL, delay)
   tests/mock_jira.py     Jira REST API 2 mock (JQL subset, paging, rendered fields, truncated download)
+  tests/mock_git_http.py authenticated smart-HTTP git server (Basic, token) over `git http-backend`
 ```
 
 ## Commands
@@ -24,10 +25,14 @@ engine/
 ```
 kb.py [--version]
 kb.py [--kb DIR] import  --zip FILE [--base-url URL] [--spaces KEYS] [--progress] [--dry-run]
-kb.py [--kb DIR] inspect --zip FILE [--json]
-kb.py [--kb DIR] fetch   --url URL (--token T | --user U --password P) [--kind confluence|jira]
+kb.py [--kb DIR] import  --kind obsidian --vault DIR [--spaces FOLDERS] [--progress]
+                         [--cancel-file FILE] [--dry-run]
+kb.py [--kb DIR] inspect (--zip FILE | --vault DIR | --git URL [--ref REF]
+                         [--token T | --user U --password P]) [--json]
+kb.py [--kb DIR] fetch   --url URL (--token T | --user U --password P) [--kind confluence|jira|obsidian]
                          [--jql JQL] [--spaces KEYS] [--space-type global|personal|all]
                          [--since YYYY-MM-DD] [--no-attachments] [--save-zip FILE] [--list-spaces]
+                         [--ref REF] [--path SUBDIR]
                          [--progress] [--cancel-file FILE] [--insecure] [--dry-run]
 kb.py [--kb DIR] index | search "terms" [-n N] [--space S] [--status S] | get ID
                  | audit [--months N] [--json] | stats
@@ -60,13 +65,27 @@ kb.py [--kb DIR] index | search "terms" [-n N] [--space S] [--status S] | get ID
   periods. An empty full query is an error (it would tombstone the base); an empty `--since` window
   is a success with zeros. `JIRA_TOKEN` / `JIRA_PASSWORD` (or the `CONFLUENCE_*` names) carry the
   credentials.
+- **`--kind obsidian --vault DIR`** reads a folder of markdown notes: the vault-relative path
+  without `.md` is the id, a top-level folder is the space, frontmatter `title`/`updated`/`tags`
+  are honoured, `[[wikilinks]]` and relative markdown links resolve to articles of the same run, and
+  embedded files are copied into `attachments/<token>/`. `.obsidian`, `.trash`, `.git` and
+  dot-entries are skipped. A link target outside the run stays as written.
+- **`--kind obsidian --url GIT_URL`** clones (depth 1, single branch) or fetches a shallow mirror in
+  `raw/git`, then reads it like a folder. `--ref` picks a branch or tag, `--path` imports a subfolder.
+  `git` is required only here; a private HTTP(S) repository takes `OBSIDIAN_GIT_TOKEN` (or `--token`),
+  or `OBSIDIAN_GIT_USER` / `OBSIDIAN_GIT_PASSWORD` (or `--user` / `--password`), which reach git
+  through the environment, never argv or the URL.
+- **`inspect --vault DIR`** reports notes and top-level folders; **`inspect --git URL [--ref]`** runs
+  `git ls-remote` and reports branches and tags. Their codes are `vault-missing`, `vault-not-dir`,
+  `vault-no-notes`, `vault-unreadable`, `git-missing`, `git-auth`, `git-not-found`, `git-network`,
+  `git-ref-missing` and `git-failed`.
 - **`--progress`** (import and fetch) prints `PROGRESS <done>/<total> <space>` on stderr, one
   line per page; `total` is the archive page count or the summed `totalSize` of the CQL page
   search. Confluence Server omits `totalSize` on the plain `/rest/api/content` listing, so `fetch`
   asks `/rest/api/content/search` for the count and keeps the plain listing only as a fallback.
   `PHASE listing|writing|indexing` marks the stage of a long run, and the DSH settings page shows it
   next to the bar. The page parses exactly these formats.
-- **`pack`** writes a portable archive of one base: articles, `MANIFEST.jsonl`, `kb.sqlite`, attachments, and `knowledge-base.json` with `"format": "dsh-knowledge-base-base"` and the public source metadata passed by `--meta` (name, base URL, spaces; never credentials). `raw/` and the old `connection.json` are left out. `--progress` prints `PACK <done>/<total>` in bytes on stderr.
+- **`pack`** writes a portable archive of one base: articles, `MANIFEST.jsonl`, `kb.sqlite`, attachments, and `knowledge-base.json` with `"format": "dsh-knowledge-base-base"` and the public source metadata passed by `--meta` (name, kind, transport, base URL or vault path, repository address/ref/subfolder, JQL, spaces, schedule, locale and last-run dates; never credentials). `raw/` and the old `connection.json` are left out. `--progress` prints `PACK <done>/<total>` in bytes on stderr.
 - **`unpack`** validates and restores such an archive; `--check` validates without writing. Archives carrying the earlier `confluence-kb.json` / `dsh-confluence-kb-base` marker are still accepted, and unpacking refuses path traversal, a foreign format and a missing marker.
 
 ## Layout of a base
@@ -76,18 +95,22 @@ kb.py [--kb DIR] index | search "terms" [-n N] [--space S] [--status S] | get ID
   INDEX.md                     generated contents, by space
   MANIFEST.jsonl               one row per page: id, hash, dates, signals
   kb.sqlite                    FTS5 index (derived: delete freely, rebuilt on demand)
-  <space>/<title-slug>--<id>.md
-  attachments/<pageId>/...      a Jira attachment lives under attachments/<KEY>/
+  <space>/<title-slug>--<id>.md    an Obsidian note is stored under a hash:
+                                  <space>/<title-slug>--<sha1(path)[:10]>.md
+  attachments/<pageId>/...      a Jira attachment lives under attachments/<KEY>/,
+                                an Obsidian embed under attachments/<note token>/
   raw/api-<stamp>.zip          a Confluence pull keeps the export it imported from
   raw/<stamp>-<ziphash>/       extracted export the import came from
   raw/jira-<stamp>-<pid>.jsonl the Jira listing while a run is going; removed when it ends
+  raw/git/                     shallow mirror of an Obsidian git source, kept between runs
   .cancel                      stop request: written by the host, removed by the engine
 ```
 
 Article frontmatter:
 
 ```yaml
-id: 101                     # Confluence page id, or a Jira issue key (stable across renames)
+id: 101                     # Confluence page id, a Jira issue key, or an Obsidian
+                            # vault-relative path (stable across renames)
 title: Настройка Patroni в двух ЦОД
 space: DBA
 source_url: https://confluence.../pages/viewpage.action?pageId=101
@@ -135,11 +158,14 @@ review_after: 2025-09-10    # source date + 6 months, not import date + 6 months
 python engine\tests\run_tests.py
 ```
 
-30 cases against synthetic exports and two mocks: parsing, noise removal, macros, tables,
-idempotent reimport, annotation survival, changed/dropped pages, search, audit, legacy export
-without `ajs-*` metadata, windows-1251, the Confluence REST mock (Bearer and Basic, paging, CQL,
-attachments), the Jira mock (projects, JQL, incremental pass, a refused query, a truncated download,
-`--no-attachments`, `--dry-run`, paging), `--progress` and `PHASE` on both paths, `inspect` and its
-error codes, `--spaces` narrowing, portable file names, duplicate page ids, a rename that keeps the
-frontmatter, a cancelled stream, a revived tombstone, a pending stop request, and the skill copy
-staying identical to this file.
+26 cases against synthetic exports and three mocks (Confluence, Jira and git-HTTP): parsing, noise
+removal, macros, tables, idempotent reimport, annotation survival, changed/dropped pages, search,
+audit, legacy export without `ajs-*` metadata, windows-1251, the Confluence REST mock (Bearer and
+Basic, paging, CQL, attachments), the Jira mock (projects, JQL, incremental pass, a refused query, a
+truncated download, `--no-attachments`, `--dry-run`, paging), an Obsidian vault as a folder and as a
+git repository, a subfolder import, a vault over HTTP with a login/password and with a token, an
+anonymous HTTP clone reported as `git-auth`, `inspect --vault`/`--git` and their codes, the Obsidian
+stop marker, `--progress` and `PHASE` on both paths, `inspect` and its error codes, `--spaces`
+narrowing, portable file names, duplicate page ids, a rename that keeps the frontmatter, a cancelled
+stream, a revived tombstone, a pending stop request, and the skill copy staying identical to this
+file.

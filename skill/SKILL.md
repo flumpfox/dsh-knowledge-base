@@ -1,6 +1,6 @@
 ---
 name: knowledge-base
-description: "Search and cite the knowledge bases (markdown corpora under ~/.dsh/kb/<id>) before answering questions about internal infrastructure, PostgreSQL/Patroni, networking, hosts, or runbooks. Sources are Confluence (HTML exports or the REST API) and Jira (REST API 2 with JQL); Obsidian and others are planned. Also covers importing, exporting and auditing the bases."
+description: "Search and cite the knowledge bases (markdown corpora under ~/.dsh/kb/<id>) before answering questions about internal infrastructure, PostgreSQL/Patroni, networking, hosts, or runbooks. Sources are Confluence (HTML exports or the REST API), Jira (REST API 2 with JQL), and Obsidian vaults (a local folder or a git repository). Also covers importing, exporting and auditing the bases."
 whenToUse: "The question may be answered by an internal wiki article (infrastructure, databases, deployment procedures, hostnames, ports, limits, runbooks), or the user asks to import, refresh, or review the knowledge base."
 ---
 
@@ -8,9 +8,9 @@ whenToUse: "The question may be answered by an internal wiki article (infrastruc
 
 Russian translation of this document: [SKILL.ru.md](SKILL.ru.md).
 
-A local markdown corpus built from external sources — Confluence HTML exports or its REST API, and
-Jira issues over REST API 2 and a JQL query. One article per page or issue, with provenance and
-freshness metadata in the frontmatter.
+A local markdown corpus built from external sources — Confluence HTML exports or its REST API, Jira
+issues over REST API 2 and a JQL query, and an Obsidian vault (a local folder or a git repository).
+One article per page, issue or note, with provenance and freshness metadata in the frontmatter.
 
 - Root: one directory per source, `~/.dsh/kb/<id>` (Windows: `C:\Users\<user>\.dsh\kb\<id>`). `--kb` picks one; without it the engine uses `KB_HOME`, else the registry default, else explains that no base is configured.
 - `INDEX.md` — generated table of contents by space.
@@ -45,9 +45,10 @@ needed to see staleness. Use the CLI below when the plugin is absent, or for mai
    with the **absolute** `file=` path the tool prints (e.g. `[07. Статистика](C:/Users/me/.dsh/kb/confluence-fuzzy/projects/07-...md)`).
    A relative path is resolved against the session workspace, and the base lives outside it, so the
    app would answer "file not found"; the absolute path opens the article in the side panel.
-   The tool also prints `source=` — the original page, or the Jira issue (`/browse/<KEY>`). Include
-   that link too, so the reader can open the source in a browser (DSH opens chat links where
-   Settings → General → "Open chat links in" says: the in-app sidebar or the default browser).
+   The tool also prints `source=` — the original page, the Jira issue (`/browse/<KEY>`), the vault
+   file or the repository blob. Include that link too, so the reader can open the source (DSH opens
+   chat links where Settings → General → "Open chat links in" says: the in-app sidebar or the default
+   browser).
 
 ## Freshness rules (non-negotiable)
 
@@ -88,9 +89,12 @@ pwsh -File <skill>/scripts/kb.ps1 import --zip <path> --base-url https://conflue
 Or pull straight from the Confluence REST API (Server/Data Center), all visible spaces:
 
 ```
-pwsh -File <skill>/scripts/kb.ps1 fetch --url https://confluence.example \
-    --token $env:CONFLUENCE_TOKEN --space-type all
+pwsh -File <skill>/scripts/kb.ps1 fetch --url https://confluence.example --space-type all
 ```
+
+The token is read from `CONFLUENCE_TOKEN` (or `JIRA_TOKEN` / `OBSIDIAN_GIT_TOKEN` below); keep it
+there rather than on the command line, where a process list, shell history and the agent's own tool
+call keep it.
 
 A Confluence **Server** that does not support personal access tokens ignores
 `Authorization: Bearer` and answers as an anonymous user with an empty space list. Use Basic
@@ -117,10 +121,9 @@ so a typed `ORDER BY` is not needed. Credentials come from `JIRA_TOKEN` / `JIRA_
 
 ```
 pwsh -File <skill>/scripts/kb.ps1 fetch --kind jira --url https://jira.example \
-    --token $env:JIRA_TOKEN --spaces OPS --jql 'status != Closed'
+    --spaces OPS --jql 'status != Closed'
 
-pwsh -File <skill>/scripts/kb.ps1 fetch --kind jira --url https://jira.example \
-    --token $env:JIRA_TOKEN --list-spaces
+pwsh -File <skill>/scripts/kb.ps1 fetch --kind jira --url https://jira.example --list-spaces
 ```
 
 An issue becomes an article: the key is the id, the project is the space, `source_url` is
@@ -131,6 +134,36 @@ An incremental pass is the same query plus `updated >= <last success date>`; it 
 and an empty result of such a pass is a success. An empty result of a **full** query is an error:
 otherwise one wrong JQL would empty the base.
 
+### Obsidian
+
+A vault is a folder of `*.md` notes. Point `import --kind obsidian` at the folder, or
+`fetch --kind obsidian` at a git repository (a shallow mirror is kept in `<base>/raw/git` and
+fetched on each run):
+
+```
+pwsh -File <skill>/scripts/kb.ps1 import --kind obsidian --vault C:\Users\me\Notes
+
+pwsh -File <skill>/scripts/kb.ps1 fetch --kind obsidian \
+    --url https://github.com/owner/vault.git --ref main --path notes
+```
+
+The note's vault-relative path without `.md` is the id, a top-level folder is the space, and
+frontmatter `title`/`updated`/`tags` are honoured. `[[wikilinks]]` and relative markdown links
+resolve to other articles of the same run; `![[file.png]]` is copied into `attachments/`. A link to a
+note outside the run stays as written. `.obsidian`, `.trash`, `.git` and dot-entries are not articles.
+An Obsidian source is always read whole: `--spaces FOLDER` narrows a run, but there is no `--since`,
+and the diff decides what changed. A private HTTP(S) repository takes a token from
+`OBSIDIAN_GIT_TOKEN` (or `--token`), or a login and password from `OBSIDIAN_GIT_USER` /
+`OBSIDIAN_GIT_PASSWORD` — never from the URL. An SSH address uses the machine's SSH key.
+
+Before importing, a vault can be checked without touching the base:
+
+```
+pwsh -File <skill>/scripts/kb.ps1 inspect --vault <folder> [--json]
+pwsh -File <skill>/scripts/kb.ps1 inspect --git <repository> [--ref <branch>] [--json]
+# A private repository: OBSIDIAN_GIT_TOKEN or OBSIDIAN_GIT_USER/OBSIDIAN_GIT_PASSWORD in the env.
+```
+
 Before importing, an archive can be checked without touching the base:
 
 ```
@@ -140,7 +173,9 @@ pwsh -File <skill>/scripts/kb.ps1 inspect --zip <path> [--json]
 It reports the size, the number of page HTML files, and the spaces found in each
 `index.html`, with stable error codes (`file-missing`, `file-empty`, `file-not-zip`,
 `file-no-pages`). `import --spaces KEY` narrows a multi-space archive; pages of the other
-spaces are still counted as present, so narrowing never tombstones them.
+spaces are still counted as present, so narrowing never tombstones them. For Obsidian, `--vault`
+reports notes and top-level folders, and `--git` reports branches and tags (a missing ref, missing
+`git` and refused credentials have their own codes).
 
 Both `import` and `fetch` accept `--progress`, which prints
 `PROGRESS <done>/<total> <space>` lines on stderr, one per page (the space may be absent
@@ -154,8 +189,9 @@ DSH settings page parses exactly those formats; keep them stable.
 - Afterwards run `audit` to see the review queue, and `stats` for counts.
 
 With the plugin installed, Settings → Knowledge base drives the same engine: it stores the
-source (server URL + token, or an export path), the selected spaces, and the schedule, shows
-live progress with a Stop button, and records each run in the Automation tasks page.
+source (server URL + token, an export path, a vault folder or a repository with its ref and optional
+subfolder), the selected spaces, and the schedule, shows live progress with a Stop button, and
+records each run in the Automation tasks page.
 
 ### Moving a base to another machine
 
@@ -166,11 +202,13 @@ pwsh -File <skill>/scripts/kb.ps1 --kb <dest> unpack --archive base.zip --json
 ```
 
 The archive holds the articles, `MANIFEST.jsonl`, `kb.sqlite`, attachments and a
-`knowledge-base.json` with the source name, kind, base URL, spaces and schedule. It never holds
-credentials. Archives with the earlier `confluence-kb.json` / `dsh-confluence-kb-base` marker still open. `pack --progress` prints `PACK <done>/<total>`. `unpack --check` validates without writing; a restored base keeps updating from the
-same server with whatever credentials the new machine stores. The settings page does both
-(Export base / Import base) and freezes the URL of an imported base — another server is a new
-source, not an edit.
+`knowledge-base.json` with the source name, kind, origin (base URL, vault folder or repository),
+spaces and schedule. It never holds credentials. Archives with the earlier `confluence-kb.json` /
+`dsh-confluence-kb-base` marker still open. `pack --progress` prints `PACK <done>/<total>`.
+`unpack --check` validates without writing; a restored base keeps updating from the
+same origin with whatever credentials the new machine stores. The settings page does both
+(Export base / Import base) and freezes the origin of an imported base — another server or vault is a
+new source, not an edit.
 
 Reviewing an article after a check:
 
@@ -181,7 +219,10 @@ Reviewing an article after a check:
 ## Limits
 
 - Attachments (diagrams, PDFs, ini files) live in `attachments/<pageId>/` — `attachments/<KEY>/` for
-  a Jira issue — as files, not as indexed text; open them by path when an article references them.
+  a Jira issue, `attachments/<note token>/` for an Obsidian note — as files, not as indexed text;
+  open them by path when an article references them.
+- An Obsidian `[[link]]` that did not resolve to a note in the same import stays exactly as written;
+  do not treat it as a link to an article of the base.
 - Macros with no exported preview (Jira, drawio source, include) appear as placeholders such as
   `*[Jira macro not exported]*`. Say the data is absent rather than inventing it.
 - The search index is derived; `kb.py index` rebuilds it if `kb.sqlite` is missing or stale.

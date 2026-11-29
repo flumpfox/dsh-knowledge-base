@@ -120,8 +120,8 @@ Windows has no signal a handler can catch: `kill` there is TerminateProcess, whi
 and the index. The Host writes `<base>/.cancel`, the engine checks it at page boundaries, writes the
 manifest, `INDEX.md` and the FTS index for what is done, removes the marker and exits 3; a second
 press kills the process outright. The first press deliberately sends no signal: on POSIX one can land
-before the engine installs its handler, and then the run ends with code null — a crash, not a cancel. Only the Jira path
-reads the marker today: a Confluence run is still ended by the signal.
+before the engine installs its handler, and then the run ends with code null — a crash, not a cancel. The Jira and
+Obsidian paths read the marker; a Confluence run is still ended by the signal.
 
 ### A page found in the source is not deprecated
 
@@ -137,3 +137,34 @@ of "not everything": `partial=True` means the run looked at only part of the sou
 `--since` pass), and the tombstone pass is skipped; `all_ids=None` without `partial` only means the
 writer collects the ids itself instead of taking them from the reader, and the pass runs as usual.
 Confusing the two either tombstones half a base after an incremental run or never notices a deletion.
+
+### A vault note is identified by its path, stored under a hash
+
+An Obsidian note's natural identity is its vault-relative path without `.md`: it is unique, it is what
+Obsidian itself links by, and it survives a retitle (the file name changes, the path does not). That
+path contains slashes, and an article file name cannot, so the file carries `slug--<sha1(path)[:10]>.md`
+and the readable id stays in the frontmatter and in the index. Using the title as the id would make a
+retitle look like a deletion plus an addition; using a random uuid would make the base unreadable.
+
+### An unresolved Obsidian link is left exactly as written
+
+The reader resolves `[[target]]` only against the notes written by this run. A link to a note outside
+the selected folders, a missing note or an ambiguous same-name note stays as `[[target]]`: the base
+shows that the link exists, and nothing pretends it points somewhere. Rewriting it to plain text or to
+a guessed path would silently destroy information.
+
+### A git vault is a shallow mirror, not a fresh clone
+
+`raw/git` is cloned with `--depth 1 --single-branch` once and then fetched and reset: re-cloning on
+every import would re-download the history and fail on a large vault, while a shallow mirror can be
+force-pushed and cleaned of removed files. The mirror lives inside the base, so it is not exported and
+never becomes a second source of truth. A token or login/password pair reaches git through
+`GIT_CONFIG_*` and `OBSIDIAN_GIT_*` in the environment: `-c http.extraHeader=…` would put the secret
+in a process list, and a credential in the URL would put it in the registry and in logs.
+
+### An Obsidian location freezes like a base URL
+
+An article records where it came from, so changing the folder or the repository after an import would
+make the base claim a vault that never produced it. The location is read-only while the base holds
+articles, unlocks when the base is cleared, and stays frozen for an imported base — the same rule as a
+Confluence base URL, with `error.locationLocked` instead of `error.baseUrlLocked`.
