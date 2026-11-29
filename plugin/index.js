@@ -13,7 +13,10 @@ import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { mergeHits, sourcesFor } from './lib/registry.js'
 import { articlePath, sourceArticleUrl } from './lib/core.js'
-import { loadSources, registerSettingsUi, translator, workspaceIdFor } from './server.js'
+import {
+  engineSearch, loadSources, logSearchMiss, missLogPath, registerSettingsUi, searchMissStats,
+  translator, workspaceIdFor,
+} from './server.js'
 
 export const name = 'knowledge-base-tools'
 // `webServer` is essential: the settings page cannot exist without its routes,
@@ -89,6 +92,26 @@ function openDb(root) {
   }
 }
 
+/** The layout of an already open index: its version, and whether the vocabulary is there. */
+function layoutOf(db) {
+  const version = Number(db.prepare('PRAGMA user_version').get()?.user_version || 0)
+  const vocab = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='vocab'").get()
+  return { version, relaxed: Boolean(vocab) }
+}
+
+/**
+ * The layout a base's index carries: version 4 adds the `vocab` table that typo
+ * correction reads, so an older index answers strictly until it is rebuilt.
+ */
+export function indexLayout(root) {
+  const db = openDb(root)
+  try {
+    return layoutOf(db)
+  } finally {
+    db.close()
+  }
+}
+
 /** Newest mtime among article files, to warn when the index lags behind the corpus. */
 function newestArticle(root) {
   let newest = 0
@@ -137,6 +160,61 @@ function matchExpression(query) {
   return terms.map(t => `"${t.replace(/"/g, '')}"*`).join(' AND ')
 }
 
+/** One index row as a tool reports it. */
+function toHit(base, row) {
+  return {
+    id: String(row.id),
+    title: String(row.title || ''),
+    space: String(row.space || ''),
+    source: base.id,
+    sourceName: base.name,
+    updated: String(row.updated || 'unknown'),
+    status: String(row.status || 'current'),
+    flags: freshness(row.updated, row.status, row.review_after),
+    snippet: String(row.snippet || '').replace(/\s+/g, ' ').trim(),
+    path: String(row.path || ''),
+    root: base.root,
+    sourceUrl: sourceArticleUrl(base, row.id),
+  }
+}
+
+/**
+ * One base's strict hits: the same expression and weights the engine's `strict`
+ * stage ranks, so a relaxed answer from the engine appends to the same ordering
+ * instead of competing with it.
+ */
+function strictHits(base, query, { limit, space, status }) {
+  const db = openDb(base.root)
+  try {
+    let sql = 'SELECT m.id, m.title, m.space, m.path, m.source_updated, m.status, m.review_after,'
+      + " snippet(fts, 2, '«', '»', ' … ', 22) AS snip"
+      + ' FROM fts JOIN meta m ON m.id = fts.id WHERE fts MATCH ?'
+    const params = [matchExpression(String(query))]
+    if (space) {
+      sql += ' AND m.space LIKE ?'
+      params.push(`%${space}%`)
+    }
+    if (status) {
+      sql += ' AND m.status = ?'
+      params.push(String(status))
+    }
+    sql += ' ORDER BY bm25(fts, 8.0, 1.0) LIMIT ?'
+    params.push(limit)
+    return db.prepare(sql).all(...params).map(row => toHit(base, {
+      id: row.id,
+      title: row.title,
+      space: row.space,
+      path: row.path,
+      updated: row.source_updated,
+      status: row.status,
+      review_after: row.review_after,
+      snippet: row.snip,
+    }))
+  } finally {
+    db.close()
+  }
+}
+
 function today() {
   return new Date().toISOString().slice(0, 10)
 }
@@ -166,13 +244,24 @@ async function resolveBases(ctx, exec, only) {
   return sourcesFor(registry, { workspaceId, only: only || '' })
 }
 
-/** Run one read against one base, reporting failure as data instead of throwing. */
-function attempt(base, run) {
-  try {
-    return { base, value: run() }
-  } catch (error) {
-    return { base, error: error instanceof Error ? error.message : String(error) }
-  }
+/**
+ * The text `kb_status` prints: one block per source, then the miss counter.
+ *
+ * Extracted so a test can pin the two lines a stale index and a recorded miss
+ * add; the tool itself only wraps it in a text result.
+ */
+export function renderStatus(v) {
+  const body = v.bases.length ? v.bases.map(base => (base.reachable
+    ? `${base.name} [${base.id}]${base.isDefault ? ' · default' : ''}${v.reached.includes(base.id) ? '' : ' · not reached'}\n`
+      + `  articles: ${base.articles}\n  spaces: ${base.spaces.join(', ') || '-'}\n`
+      + `  statuses: ${base.statuses.join(', ') || '-'}\n  last ingest: ${base.lastIngest}\n`
+      + `  newest source date: ${base.newestSource}\n  due for review: ${base.dueForReview}\n`
+      + `  root: ${base.root}${base.indexLag ? '\n  index lags behind the corpus: run kb.py index' : ''}`
+      + (base.relaxed ? '' : `\n  index layout ${base.indexLayout}: typo correction is off, run kb.py index`)
+    : `${base.name} [${base.id}]${base.isDefault ? ' · default' : ''} · no index yet\n  root: ${base.root}`))
+    .join('\n\n')
+    : 'No knowledge base sources are configured. Add one in Settings → Knowledge base, or import a portable base archive.'
+  return body + (v.misses ? `\n\nsearch misses logged: ${v.misses} (${v.missLog})` : '')
 }
 
 export async function apply(ctx) {
@@ -252,48 +341,56 @@ export async function apply(ctx) {
       const bases = await resolveBases(ctx, exec, args.source)
       if (bases.length === 0) throw new Error('no knowledge base source is configured; open Settings → Knowledge base')
       const limit = Math.min(Math.max(Number(args.limit) || 6, 1), 20)
-      const attempts = bases.map(base => attempt(base, () => {
-        const db = openDb(base.root)
+      const attempts = []
+      for (const base of bases) {
+        let hits
         try {
-          let sql = 'SELECT m.id, m.title, m.space, m.path, m.source_updated, m.status, m.review_after,'
-            + " snippet(fts, 2, '«', '»', ' … ', 22) AS snip"
-            + ' FROM fts JOIN meta m ON m.id = fts.id WHERE fts MATCH ?'
-          const params = [matchExpression(String(args.query))]
-          if (args.space) {
-            sql += ' AND m.space LIKE ?'
-            params.push(`%${args.space}%`)
-          }
-          if (args.status) {
-            sql += ' AND m.status = ?'
-            params.push(String(args.status))
-          }
-          sql += ' ORDER BY bm25(fts, 8.0, 1.0) LIMIT ?'
-          params.push(limit)
-          return db.prepare(sql).all(...params).map(row => ({
-            id: String(row.id),
-            title: String(row.title || ''),
-            space: String(row.space || ''),
-            source: base.id,
-            sourceName: base.name,
-            updated: String(row.source_updated || 'unknown'),
-            status: String(row.status || 'current'),
-            flags: freshness(row.source_updated, row.status, row.review_after),
-            snippet: String(row.snip || '').replace(/\s+/g, ' ').trim(),
-            path: String(row.path || ''),
-            root: base.root,
-            sourceUrl: sourceArticleUrl(base, row.id),
-          }))
-        } finally {
-          db.close()
+          hits = strictHits(base, String(args.query), { limit, space: args.space, status: args.status })
+        } catch (error) {
+          attempts.push({ base, error: error instanceof Error ? error.message : String(error) })
+          continue
         }
-      }))
+        let note = ''
+        if (hits.length < limit) {
+          // A thin strict answer is where a typo costs the most: the engine
+          // corrects one term, or drops one, and says so in a note. It is a
+          // single process on this path only, and it never rebuilds the index.
+          const relaxed = await engineSearch(base.root, args.query,
+            { limit, space: args.space, status: args.status })
+          const known = new Set(hits.map(hit => hit.id))
+          for (const hit of relaxed.hits) {
+            if (hits.length >= limit) break
+            const id = String(hit.id)
+            if (known.has(id)) continue
+            known.add(id)
+            hits.push(toHit(base, hit))
+          }
+          note = relaxed.note
+        }
+        attempts.push({ base, value: hits, note })
+      }
       const hits = mergeHits(attempts.filter(entry => entry.value).map(entry => ({ hits: entry.value })), limit)
       const problems = attempts.filter(entry => entry.error).map(entry => `${entry.base.id}: ${entry.error}`)
       const lagging = attempts.filter(entry => entry.value && indexLag(entry.base.root))
         .map(entry => entry.base.id)
+      const relaxed = attempts.filter(entry => entry.note).map(entry => `${entry.base.id}: ${entry.note}`)
+      const corrected = relaxed.some(note => /corrected "/.test(note))
       const notes = []
       if (problems.length) notes.push(`unavailable: ${problems.join('; ')}`)
       if (lagging.length) notes.push(`index lags behind the corpus in ${lagging.join(', ')}: run kb.py index`)
+      if (relaxed.length) notes.push(`search was relaxed: ${relaxed.join('; ')}`)
+      if (!problems.length && (hits.length === 0 || corrected)) {
+        // An empty answer and a recovered typo are the two signals about the
+        // corpus and the query style. The line stays on this machine, holds no
+        // article text, and a failure to write it never changes the answer. A
+        // query that failed because a base was unavailable is not a corpus gap.
+        logSearchMiss({
+          source: bases.map(base => base.id).join(','),
+          query: String(args.query),
+          hits: hits.length,
+          corrected,
+        })
+      }
       return {
         hits,
         searched: bases.map(base => base.id),
@@ -511,24 +608,17 @@ export async function apply(ctx) {
                 newestSource: { type: 'string', required: true },
                 dueForReview: { type: 'integer', required: true },
                 indexLag: { type: 'boolean', required: true },
+                indexLayout: { type: 'integer', required: true },
+                relaxed: { type: 'boolean', required: true },
               },
             },
           },
           reached: { type: 'array', required: true, items: { type: 'string' } },
+          misses: { type: 'integer', required: true },
+          missLog: { type: 'string', required: true },
         },
       },
-      render: (_args, v) => [{
-        type: 'text',
-        text: v.bases.length ? v.bases.map(base => (base.reachable
-          ? `${base.name} [${base.id}]${base.isDefault ? ' · default' : ''}${v.reached.includes(base.id) ? '' : ' · not reached'}\n`
-            + `  articles: ${base.articles}\n  spaces: ${base.spaces.join(', ') || '-'}\n`
-            + `  statuses: ${base.statuses.join(', ') || '-'}\n  last ingest: ${base.lastIngest}\n`
-            + `  newest source date: ${base.newestSource}\n  due for review: ${base.dueForReview}\n`
-            + `  root: ${base.root}${base.indexLag ? '\n  index lags behind the corpus: run kb.py index' : ''}`
-          : `${base.name} [${base.id}]${base.isDefault ? ' · default' : ''} · no index yet\n  root: ${base.root}`))
-          .join('\n\n')
-          : 'No knowledge base sources are configured. Add one in Settings → Knowledge base, or import a portable base archive.',
-      }],
+      render: (_args, v) => [{ type: 'text', text: renderStatus(v) }],
     },
     async execute(_args, exec) {
       const registry = loadSources()
@@ -537,10 +627,12 @@ export async function apply(ctx) {
       const bases = registry.sources.map(source => {
         let rows = []
         let reachable = true
+        let layout = null
         try {
           const db = openDb(source.root)
           try {
             rows = db.prepare('SELECT space, status, source_updated, review_after FROM meta').all()
+            layout = layoutOf(db)
           } finally {
             db.close()
           }
@@ -580,9 +672,12 @@ export async function apply(ctx) {
           newestSource: dates.length ? dates[dates.length - 1] : 'unknown',
           dueForReview: due,
           indexLag: reachable ? indexLag(source.root) : false,
+          indexLayout: layout ? layout.version : 0,
+          relaxed: Boolean(layout && layout.relaxed),
         }
       })
-      return { bases, reached }
+      const misses = searchMissStats()
+      return { bases, reached, misses: misses.count, missLog: missLogPath() }
     },
     presentCall: () => ({ card: 'generic', title: cardTitle('tool.status.title'), kind: 'read', rawInput: {} }),
   }))

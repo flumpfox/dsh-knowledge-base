@@ -106,3 +106,11 @@ tombstone every article of the source; an incremental pass with nothing new is a
 In the DSH credential store (`%USERPROFILE%\.dsh\.credentials.yaml`), one record per source, never
 in the base, never in an exported archive, never in git. The run passes them to the engine through
 the environment.
+
+## `kb_status` says "index layout 3: typo correction is off" — what now?
+
+That base was indexed by a release before 1.3.0, so its index carries no vocabulary and search still
+works, but literally: a mistyped word is not corrected. Rebuild the base with
+`kb.py --kb ~/.dsh/kb/<id> index`, or simply start an import — every import ends with a rebuild. It
+takes seconds on a small base and a few minutes on a large one, and the articles themselves are never
+touched. Until then the base answers strictly, so nothing is broken.

@@ -8,7 +8,7 @@
 | Host plugin | `plugin/server.js` | routes, per-source jobs, credentials, export/import of bases |
 | Host plugin | `plugin/lib/registry.js` | pure source registry: sources, default, workspace sets |
 | Host plugin | `plugin/lib/core.js` | pure helpers: progress, URL, paths, dates |
-| Engine | `engine/kb.py` | export/REST/vault parsing, the shared page writer, git mirror, diff, index and FTS5, portable archives |
+| Engine | `engine/kb.py` | export/REST/vault parsing, the shared page writer, git mirror, diff, the FTS index with its term vocabulary, portable archives |
 | Client | `plugin/client.js` | the Settings → Knowledge base section |
 | Skill | `skill/scripts/kb.py` | the same engine, installed under `~/.dsh/skills/knowledge-base` |
 

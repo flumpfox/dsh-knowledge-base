@@ -3,6 +3,36 @@
 Public releases start here. Earlier 2.x iterations were private pre-public builds and are not part
 of this history (their notes live in the private repository).
 
+## 1.3.0 — 2026-11-29
+
+### Added
+
+- **A search that forgives a typo or an unexpected word form.** A query still starts as a literal AND
+  of prefix terms; when that fills fewer hits than asked for, the engine replaces one term with the
+  nearest word in the index (one edit away, the most frequent first) and, if that finds nothing, drops
+  one term. Strict hits keep their order, relaxed ones fill the rest, and the answer carries a note
+  naming what was corrected. On the project's test bases this moved the target article into the first
+  six hits for 88 % and 97 % of queries built from real articles with one mistyped character, against
+  5 % before; `engine/tests/fuzzy_bench.py` holds the procedure and the numbers.
+- **A term vocabulary in the index** (`vocab(term, freq)`), built in one pass with the FTS table: about
+  5 MB, +1.8 %, on a 33 000-article base, and a correction costs five indexed lookups instead of a
+  pass over 245 000 terms.
+- **`kb_status` reports the index layout and the logged search misses.**
+- **A local record of searches that found nothing.** An empty answer, and an answer that only a
+  correction rescued, is appended to `search-misses.jsonl` next to the registry: one JSON line with
+  the query, the sources, the hit count and the time, never article text. It rotates at 1 MB, and
+  `KB_MISS_LOG=0` turns it off.
+- **`kb.py search --fuzzy --json --reuse-index`**, the shape the plugin uses for a relaxed answer.
+
+### Changed
+
+- **The index layout is 4.** An index built by 1.2.x carries no vocabulary, so search answers strictly
+  there until the base is rebuilt by the next import or `kb.py index`, and `kb_status` says so. The
+  index is derived, so nothing else migrates — see [docs/UPGRADING.md](docs/UPGRADING.md).
+- `kb.py search` prints a `note:` line when the answer was relaxed.
+- The plugin asks the engine only when the strict answer is thin, and appends the relaxed hits after
+  the strict ones instead of re-ranking them.
+
 ## 1.2.1 — 2026-11-29
 
 ### Fixed

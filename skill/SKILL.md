@@ -35,6 +35,8 @@ needed to see staleness. Use the CLI below when the plugin is absent, or for mai
 1. **Search before answering**; never recall an internal fact from memory when the base can
    hold it: `pwsh -File <skill>/scripts/kb.ps1 search "patroni etcd"`.
    FTS5 with prefix matching: 2–4 distinctive terms, Russian or English, no quotes needed.
+   The search already corrects one mistyped term and, failing that, drops one; if it returns nothing,
+   change the words rather than repeating the same query.
 2. **Read the frontmatter of every hit** before trusting the body. Four fields decide:
    - `status` — `current` is usable; `legacy`/`deprecated` is history, say so explicitly.
    - `source_updated` — when the page itself last changed (`unknown` means nobody knows).
@@ -225,7 +227,8 @@ Reviewing an article after a check:
   do not treat it as a link to an article of the base.
 - Macros with no exported preview (Jira, drawio source, include) appear as placeholders such as
   `*[Jira macro not exported]*`. Say the data is absent rather than inventing it.
-- The search index is derived; `kb.py index` rebuilds it if `kb.sqlite` is missing or stale.
+- The search index is derived; `kb.py index` rebuilds it if `kb.sqlite` is missing or stale, and
+  an index of layout 3 (before 1.3.0) has no vocabulary, so typo correction is off until a rebuild.
 - One `id` is one file. An import deletes a stale twin carrying the same id (the summary counts it
   as `duplicates`) and the index keeps one row per id, warning about leftovers instead of failing.
 - Attachment titles are made portable: `image 21:0:24.png` becomes `image 21_0_24.png` both on

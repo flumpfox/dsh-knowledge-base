@@ -9,7 +9,7 @@ Builds local knowledge bases for the agent from external knowledge sources and g
 | `kb_search` | full-text search over titles and bodies, ranked, with a snippet |
 | `kb_read` | one article in full, by page id, issue key or title fragment |
 | `kb_review` | the queue of articles due for re-verification |
-| `kb_status` | article count, spaces, statuses, last ingest, index lag |
+| `kb_status` | article count, spaces, statuses, last ingest, index lag and layout, logged misses |
 
 Every result carries `updated` (the source page's own last-modified date), `status`
 (`current` / `legacy` / `deprecated`) and computed flags such as `review-due` or `8m old`.
@@ -23,6 +23,40 @@ the issue key (`/browse/<KEY>`), and for an Obsidian note a `file://` address or
 blob address. DSH opens chat links where its own
 setting says — Settings → General → “Open chat links in”: the in-app sidebar or the default
 browser — so the primary source is one click away in whichever place the reader prefers.
+
+## How a query is answered
+
+`kb_search` sends every word of the query as a prefix, joined by AND, and ranks with `bm25`
+(title weight 8, body 1). That is the `strict` stage: it is literal, and one wrong word — a typo,
+an inflection the prefix cannot cover — returns nothing at all.
+
+When the strict stage fills fewer than `limit` hits, the plugin asks the engine for a relaxed
+answer (`kb.py search --fuzzy --json --reuse-index`) and appends what it adds:
+
+1. **Correction.** One term at a time is replaced by words one edit away in the index vocabulary
+   (a character deleted, inserted, replaced or swapped), the most frequent candidates first.
+2. **Dropping.** If no correction lands, one term is dropped and the rest are searched again.
+
+Strict hits always stay first; relaxed ones fill the remaining slots and never displace them. The
+result carries a `note` such as `search was relaxed: wiki: corrected "patrny" to "patroni"`, so the
+model knows its query was not taken literally and can rephrase.
+
+The correction reads the `vocab` table that `kb.py index` and every import write into the index
+(layout version 4). An index built by an older release has no vocabulary: it answers strictly, and
+the relaxations start working after the next import or `kb.py index`. The engine call runs with
+`--reuse-index`, so a tool call never starts a rebuild of a large base.
+
+Measured on a 1 774-article and a 33 238-article base with one character mistyped in one of three
+words, the share of queries whose target article is in the first six hits goes from 5 % (strict) to
+88 % and 97 % (relaxed). Synonyms and a query in another language are not covered: that is a
+different search, not a relaxation.
+
+An empty answer, and an answer that only a correction produced, is appended to `search-misses.jsonl`
+in the knowledge-base home (`~/.dsh/kb`, or `KB_DIR`): one JSON line with the query, the sources, the
+number of hits and the time — never article text. The file stays on this machine, rotates to `.old`
+at 1 MB, and a failed write never changes the answer; `KB_MISS_LOG=0` turns it off. `kb_status`
+counts the entries, and names an index whose layout predates the vocabulary:
+`index layout 3: typo correction is off, run kb.py index`.
 
 ## Settings → Knowledge base
 
@@ -275,7 +309,8 @@ default source and keeps its base directory, so articles, manifest and index sta
 - Jira: an empty query result is an error, not an empty base — otherwise one wrong JQL would
   tombstone every article of the source. An empty incremental window, by contrast, succeeds with
   zeros.
-- Search is lexical (FTS5 prefix matching), not semantic: synonyms need a second query.
+- Search is lexical (FTS5 prefix matching) with a relaxation for a mistyped or inflected term, not
+  semantic: synonyms and another language need a second query.
 - Attachments are files on disk, not indexed text; `kb_read` returns the article body only.
 - An Obsidian source is read whole on every run: a folder from disk, a repository from its shallow
   mirror. The first import downloads depth 1 of one branch; later runs fetch the same ref. A huge

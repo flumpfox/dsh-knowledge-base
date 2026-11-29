@@ -19,7 +19,7 @@
  */
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync, chmodSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync, chmodSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -64,6 +64,62 @@ function kbHome() {
 /** One registry file next to the sources it describes. */
 function registryFile() {
   return join(kbHome(), 'knowledge-sources.json')
+}
+
+/** Local record of searches that found nothing: one JSON line per call. */
+export const MISS_LOG = 'search-misses.jsonl'
+/** Rotate instead of growing without bound: this is a signal, not an archive. */
+const MISS_LOG_LIMIT = 1_000_000
+
+export function missLogPath(home = kbHome()) {
+  return join(home, MISS_LOG)
+}
+
+/**
+ * Append one line about a search that came back empty, or empty until relaxed.
+ *
+ * The line carries the query, the sources, the number of hits and the time; never
+ * article text. It stays on this machine, and a logging failure never becomes a
+ * search failure: the caller gets `false`, the answer is unchanged.
+ */
+export function logSearchMiss(entry, home = kbHome(), limit = MISS_LOG_LIMIT) {
+  // `KB_MISS_LOG=0` turns the record off for a machine where even a local query
+  // log is too much.
+  if (process.env.KB_MISS_LOG === '0') return false
+  try {
+    const path = missLogPath(home)
+    if (existsSync(path) && statSync(path).size > limit) renameSync(path, `${path}.old`)
+    appendFileSync(path, JSON.stringify({ at: new Date().toISOString(), ...entry }) + '\n', 'utf8')
+    return true
+  } catch {
+    return false
+  }
+}
+
+/** The recorded entries, oldest first; `limit` keeps the newest N. */
+export function readSearchMisses({ home = kbHome(), limit = 0 } = {}) {
+  try {
+    const lines = readFileSync(missLogPath(home), 'utf8').split('\n').filter(Boolean)
+    const picked = limit > 0 ? lines.slice(-limit) : lines
+    return picked.map(line => {
+      try {
+        return JSON.parse(line)
+      } catch {
+        return null
+      }
+    }).filter(Boolean)
+  } catch {
+    return []
+  }
+}
+
+/** How many entries are recorded and when the last one happened. */
+export function searchMissStats(home = kbHome()) {
+  const misses = readSearchMisses({ home })
+  return {
+    count: misses.length,
+    lastAt: misses.length ? String(misses[misses.length - 1].at || '') : '',
+  }
 }
 
 function legacyStateFile() {
@@ -446,6 +502,20 @@ function lastEngineJson(stdout) {
     }
   }
   return null
+}
+
+/** Run `kb.py search --fuzzy --json` for one base; an engine failure is an empty answer. */
+export async function engineSearch(root, query, { limit = 6, space = '', status = '' } = {}) {
+  const args = ['--kb', root, 'search', String(query), '--fuzzy', '--json', '--reuse-index', '-n', String(limit)]
+  if (space) args.push('--space', String(space))
+  if (status) args.push('--status', String(status))
+  // `--reuse-index` matters more than the speed: a tool call must never start a
+  // rebuild of a 30k-article base, so a stale or pre-vocabulary index answers
+  // strictly instead.
+  const result = await runEngine(args, 30_000)
+  const parsed = lastEngineJson(result.stdout)
+  if (!parsed || !Array.isArray(parsed.hits)) return { hits: [], note: '' }
+  return { hits: parsed.hits, note: String(parsed.note || '') }
 }
 
 /** Run `kb.py inspect` in whatever shape the source needs; never a secret in argv. */

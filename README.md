@@ -6,7 +6,7 @@ Server / Data Center**, over REST API 2 and a JQL query, and an **Obsidian vault
 or a git repository, with frontmatter, `[[wikilinks]]` and attachments.
 
 ![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)
-![Version](https://img.shields.io/badge/version-1.2.1-blue.svg)
+![Version](https://img.shields.io/badge/version-1.3.0-blue.svg)
 ![DSH](https://img.shields.io/badge/DSH-0.2.2--rc.x-orange.svg)
 ![CI](https://github.com/flumpfox/dsh-knowledge-base/actions/workflows/ci.yml/badge.svg)
 
@@ -37,6 +37,11 @@ Russian version: [README.ru.md](README.ru.md).
 - **Agent tools with provenance.** `kb_search`, `kb_read`, `kb_review` and `kb_status` return the
   article's last-modified date, status and review flags with every result, so an old fact is
   flagged instead of trusted.
+- **Search that forgives a typo.** A query is a literal AND of prefix terms first; when that finds
+  little, one term is corrected to the nearest word of the index vocabulary and, failing that, one
+  term is dropped. Strict hits stay first, and the result says which term was corrected. On the
+  project's test bases this moved the target article into the first six hits for 88–97 % of queries
+  with one mistyped character, against 5 % before.
 - **Scheduled imports.** Incremental and full passes; an Obsidian vault is always re-read whole. The
   Host imports on its own timer while the DSH app is running.
 - **Live progress and Stop.** The engine prints page progress; the page shows pages done, the
@@ -98,12 +103,13 @@ with `set_bundle`; the linked code reloads without a restart, client changes nee
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — components and data flow.
 - [docs/DECISIONS.md](docs/DECISIONS.md) — why the design is what it is.
 - [docs/FAQ.md](docs/FAQ.md) — the questions that come up in practice.
-- [docs/UPGRADING.md](docs/UPGRADING.md) — moving an installation to 1.2.1.
+- [docs/UPGRADING.md](docs/UPGRADING.md) — moving an installation to 1.3.0.
 - [CHANGELOG.md](CHANGELOG.md) — what changed per release.
 
 ## Scope and limitations
 
-- One base per source; search is lexical (FTS5 prefix matching), not semantic.
+- One base per source; search is lexical (FTS5 prefix matching, plus a relax stage that corrects a
+  mistyped term or drops one), not semantic.
 - Nothing reaches the source live: a page, issue or note changed after the last import is invisible
   until the next import, and `kb_status` reports a stale index instead of repairing it.
 - For Confluence and Jira an incremental pass reads only what changed; it never marks the rest gone.

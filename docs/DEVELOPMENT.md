@@ -52,6 +52,38 @@ checks another directory. A machine without the skill installed is not, by itsel
 exits 0 — but a `skill/scripts/kb.py` that differs from `engine/kb.py` still fails, installed or not,
 and CI runs that check in its tooling job.
 
+## Search stand
+
+`engine/tests/fuzzy_bench.py` measures retrieval, not correctness: a query is built
+from an article's own words with one character mistyped, and the stand asks whether
+that article lands in the first `--limit` hits. It runs five stages — `strict` (the
+literal expression), `drop` (the mistyped term removed), `correct` (the term
+replaced by the nearest vocabulary words), `rrf` (the last two fused) and `product`
+(the shipped `search_con()` from `engine/kb.py`) — and prints recall@N, MRR, the
+share of empty results and latency per stage.
+
+```powershell
+npm run bench -- --kb ~/.dsh/kb/fuzzy-jira
+npm run bench -- --kb ~/.dsh/kb/fuzzy-jira --save engine/tests/_bench/fuzzy-jira.json
+npm run bench -- --kb ~/.dsh/kb/fuzzy-jira --cases engine/tests/_bench/fuzzy-jira.json --json
+```
+
+Cases come from `--seed` (default 42) and `--samples` (default 300), so one base
+gives one list. Freeze that list with `--save` before comparing two
+implementations, then replay it with `--cases`: the `stages` block of the JSON is
+deterministic, the `timing_ms` block is not. `engine/tests/_bench` is ignored by
+git and is not cleared by the test run, which is where a set frozen from a real
+base belongs — its page ids are not for publication.
+
+The stand knows which word the case mistyped; the product does not. `drop` and
+`correct` are therefore an upper bound for a stage that has to guess, and a stage
+that tries every term, or fuses more lists, must be measured against these numbers
+instead of being assumed equal to them.
+
+`npm run bench -- --selftest` builds a six-article base and proves that a mistyped
+term is corrected, that the frozen file round-trips and that the metrics add up;
+the engine suite runs the same check as case 27.
+
 ## Running against a live profile
 
 1. In `~/.dsh/profiles/<profile>/package.json`, keep a link dependency to `plugin/` and add the
@@ -82,6 +114,9 @@ one directory per source and `exports/`.
 `git ls-remote`, so it needs the network but never clones).
 - A source's base directory can be checked directly: `kb.py --kb <dir> stats` and
   `kb.py --kb <dir> search "term"`.
+- `~/.dsh/kb/search-misses.jsonl` (or the same name under `KB_DIR`) collects the searches that
+  found nothing and the ones only a correction answered: one JSON line each, no article text,
+  rotated to `.old` at 1 MB. `kb_status` reports the count.
 
 ## Release loop
 

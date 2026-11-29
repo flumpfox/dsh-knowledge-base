@@ -73,6 +73,33 @@ Nothing to migrate: the base format, the registry file, the credential keys and 
 argument are unchanged. Reinstall the bundle if you want the corrected preview image; existing
 sources and bases keep working as they are.
 
+## From 1.2.1 to 1.3.0
+
+Search learns to relax a query that matches too little: it corrects a mistyped word, or drops one and
+searches the rest, and every such answer says so in a note. The base format, the registry file, the
+credential keys and the archive markers are unchanged. The search index, however, gained a vocabulary
+table (layout 4), and an index built by 1.2.1 has none: a mistyped word cannot be corrected until the
+index is rebuilt, and `kb_status` reports exactly that.
+
+1. Sync the engine first: `npm run check-skill -- --sync` (or unpack the new `skill.zip` into
+   `%USERPROFILE%\.dsh\skills\knowledge-base\`). A 1.3.0 Host calls `kb.py search` with `--fuzzy`,
+   `--json` and `--reuse-index`; a 1.2.1 engine rejects those flags, and the tool quietly keeps its
+   strict answer - no error, but no relaxation either.
+2. Install the 1.3.0 bundle and restart the app if the bundle is copied rather than linked; a linked
+   checkout reloads the Host module without a restart.
+3. Rebuild each base: `kb.py --kb ~/.dsh/kb/<id> index`, or wait for the next import - every import
+   ends with a rebuild. A 1 774-article base takes about 12 seconds, a 33 000-issue base about three
+   minutes. The rebuild replaces `kb.sqlite` and is not atomic: an interrupted run leaves the base
+   without an index until the command is repeated, while the articles themselves are never touched.
+   A plain `kb.py search` also rebuilds a stale index before answering, so the first search after the
+   upgrade can wait that long; `--reuse-index` searches what is already there.
+4. Check the result with `kb_status`: a base still on the old layout prints `index layout 3: typo
+   correction is off, run kb.py index`. Nothing else needs migrating.
+
+`kb_status` also counts the searches that found nothing and the ones a correction rescued; they are
+appended to `~/.dsh/kb/search-misses.jsonl` (one JSON line per search, no article text, rotated at
+1 MB). Set `KB_MISS_LOG=0` to turn that record off.
+
 ## From an earlier 1.x release
 
 Pull the repository, run `npm test` and `npm run pack`, install the new bundle and restart the app
@@ -82,4 +109,6 @@ when the package name or the bundle row changed. Bases and sources stay where th
 
 Before upgrading, keep the previous `.tgz` and a bundle snapshot of the repository: the project's
 private history uses tags for exactly this. A rollback reinstalls the previous bundle; the data
-directory is untouched unless the format changed (it did once, at 1.0.0 — see above).
+directory is untouched unless the format changed (it did once, at 1.0.0 — see above). The search index
+changed with 1.3.0, but it is derived: an older engine rebuilds it on the next import or `kb.py index`,
+and articles, sources and credentials are never affected.

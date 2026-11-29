@@ -13,7 +13,7 @@ Commands:
   fetch   --url URL --token TOKEN [--spaces KEYS] [--since DATE] [--progress] [--save-zip FILE]
   fetch   --kind obsidian --url GIT_URL [--ref REF] [--path SUBDIR] [--progress]
   index   [--kb DIR]
-  search  QUERY... [--kb DIR] [-n 10] [--space S] [--status S]
+  search  QUERY... [--kb DIR] [-n 10] [--space S] [--status S] [--fuzzy] [--json] [--reuse-index]
   get     ID [--kb DIR]
   audit   [--kb DIR] [--stale] [--json] [--months N]
   stats   [--kb DIR]
@@ -71,7 +71,7 @@ except Exception:
 # constants
 # --------------------------------------------------------------------------
 
-VERSION = "1.2.1"
+VERSION = "1.3.0"
 
 VOID = {
     "area", "base", "br", "col", "embed", "hr", "img", "input", "link",
@@ -171,7 +171,7 @@ VAULT_LINK_RE = re.compile(
 )
 
 # bump when the search index layout or its text preprocessing changes
-FTS_VERSION = 3
+FTS_VERSION = 4
 
 SIGNAL_PATTERNS = {
     "ipv4": re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b"),
@@ -2723,6 +2723,10 @@ def build_fts(kb: Path, manifest: dict | None = None):
     if db.exists():
         db.unlink()
     con = sqlite3.connect(db)
+    # The vocabulary is built through a virtual table; a file-backed temp store
+    # would need a writable directory next to a base that may be read-only for the
+    # caller, so keep it in memory.
+    con.execute("PRAGMA temp_store = memory")
     con.executescript(
         """
         CREATE TABLE meta(
@@ -2730,6 +2734,7 @@ def build_fts(kb: Path, manifest: dict | None = None):
             source_updated TEXT, status TEXT, review_after TEXT, tags TEXT);
         CREATE VIRTUAL TABLE fts USING fts5(
             id UNINDEXED, title, body, tokenize="unicode61 remove_diacritics 2", prefix="2 3 4");
+        CREATE TABLE vocab(term TEXT PRIMARY KEY, freq INTEGER) WITHOUT ROWID;
         """
     )
     rows, fts_rows = [], []
@@ -2746,6 +2751,12 @@ def build_fts(kb: Path, manifest: dict | None = None):
               f"{preview}{' …' if len(duplicates) > 5 else ''}", file=sys.stderr)
     con.executemany("INSERT INTO meta VALUES(?,?,?,?,?,?,?,?)", rows)
     con.executemany("INSERT INTO fts(id,title,body) VALUES(?,?,?)", fts_rows)
+    # One row per indexed term with its occurrence count: the search reads it to
+    # guess a mistyped word, and a search must never have to scan the whole
+    # vocabulary to do that.
+    con.execute("CREATE VIRTUAL TABLE temp.vocab_src USING fts5vocab(main, fts, 'instance')")
+    con.execute("INSERT INTO main.vocab(term, freq) SELECT term, count(*) FROM temp.vocab_src GROUP BY term")
+    con.execute("DROP TABLE temp.vocab_src")
     con.execute(f"PRAGMA user_version = {FTS_VERSION}")
     con.commit()
     con.close()
@@ -2803,39 +2814,199 @@ def ensure_fts(kb: Path) -> Path:
 # search / get / audit / stats
 # --------------------------------------------------------------------------
 
+# Search stages, in the order a query walks them. The plugin asks for the same
+# answer through `search --json`, so the expression shape, the weights and the
+# order below are a contract: change them together and re-run the stand in
+# engine/tests/fuzzy_bench.py.
+SEARCH_LIMIT = 6
+SEARCH_CANDIDATES = 3
+SEARCH_LATIN = "abcdefghijklmnopqrstuvwxyz"
+SEARCH_CYRILLIC = "абвгдеёжзийклмнопрстуфхцчшщъыьэюя"
+SEARCH_DIGITS = "0123456789"
+
+
+def search_terms(query) -> list:
+    """The words a query is reduced to: two characters or more, safe for FTS5."""
+    return [t for t in re.findall(r"[\w-]+", " ".join(query), re.UNICODE) if len(t) > 1]
+
+
+def _match_all(terms) -> str:
+    return " AND ".join(f'"{t}"*' for t in terms)
+
+
+def _match_any(terms) -> str:
+    return "(" + " OR ".join(f'"{t}"' for t in terms) + ")"
+
+
+def _rank(con, match: str, limit: int, space: str = "", status: str = "") -> list:
+    """Rank one MATCH expression the way every caller of search sees it."""
+    sql = ("SELECT m.id, m.title, m.space, m.path, m.source_updated, m.status, m.review_after,"
+           " snippet(fts, 2, '«', '»', ' … ', 18) AS snip"
+           " FROM fts JOIN meta m ON m.id = fts.id WHERE fts MATCH ?")
+    params = [match]
+    if space:
+        sql += " AND m.space LIKE ?"
+        params.append(f"%{space}%")
+    if status:
+        sql += " AND m.status = ?"
+        params.append(status)
+    sql += " ORDER BY bm25(fts, 8.0, 1.0) LIMIT ?"
+    params.append(limit)
+    try:
+        return con.execute(sql, params).fetchall()
+    except sqlite3.OperationalError:
+        return []
+
+
+def _has_vocab(con) -> bool:
+    """An index built before the vocabulary table cannot correct a typo."""
+    try:
+        return bool(con.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='vocab'").fetchone())
+    except sqlite3.Error:
+        return False
+
+
+def _alphabet(word: str) -> str:
+    if any("а" <= char <= "я" or char == "ё" for char in word):
+        return SEARCH_CYRILLIC
+    if any(char in SEARCH_DIGITS for char in word):
+        return SEARCH_LATIN + SEARCH_DIGITS
+    return SEARCH_LATIN
+
+
+def _edits(word: str) -> set:
+    """Every word one edit away: a character deleted, inserted, replaced or swapped."""
+    letters = _alphabet(word)
+    out = {word[:i] + word[i + 1:] for i in range(len(word))}
+    out |= {word[:i] + word[i + 1] + word[i] + word[i + 2:] for i in range(len(word) - 1)}
+    for i in range(len(word) + 1):
+        out |= {word[:i] + char + word[i:] for char in letters}
+    for i in range(len(word)):
+        out |= {word[:i] + char + word[i + 1:] for char in letters}
+    out.discard(word)
+    return out
+
+
+def _corrections(con, word: str, count: int = SEARCH_CANDIDATES) -> list:
+    """The indexed words nearest to `word`, the most frequent first."""
+    # A term longer than this is an id or a hash, not a word with a typo, and its
+    # edit set would cost more than the whole search.
+    if not 2 <= len(word) <= 32:
+        return []
+    variants = sorted(_edits(word))
+    found = []
+    try:
+        for start in range(0, len(variants), 400):
+            chunk = variants[start:start + 400]
+            marks = ",".join("?" * len(chunk))
+            # `main.` is required: a temporary `vocab` table (fts5vocab) shadows the
+            # persistent one for an unqualified name.
+            found.extend(con.execute(f"SELECT term, freq FROM main.vocab WHERE term IN ({marks})", chunk))
+    except sqlite3.OperationalError:
+        # A vocabulary from another layout is not worth failing a search over.
+        return []
+    found.sort(key=lambda row: (-row[1], len(row[0]), row[0]))
+    return [row[0] for row in found[:count]]
+
+
+def _fuse(lists, limit: int) -> list:
+    """Strict hits first, then the relaxed ones: an exact hit never moves down."""
+    seen, out = set(), []
+    for rows in lists:
+        for row in rows:
+            if row[0] in seen:
+                continue
+            seen.add(row[0])
+            out.append(row)
+            if len(out) >= limit:
+                return out
+    return out
+
+
+def search_con(con, terms, limit: int = SEARCH_LIMIT, space: str = "", status: str = "",
+               fuzzy: bool = True, candidates: int = SEARCH_CANDIDATES):
+    """Answer one query: strictly first, relaxed only when the strict hits are thin.
+
+    Returns `(rows, note)`. The note is empty unless a relaxed stage contributed,
+    so a caller can tell the model that its query was not taken literally.
+    """
+    terms = list(terms)
+    if not terms:
+        return [], ""
+    strict = _rank(con, _match_all(terms), limit, space, status)
+    if len(strict) >= limit or not fuzzy:
+        return strict, ""
+    lists, notes = [strict], []
+    seen = {row[0] for row in strict}
+
+    def take(rows) -> bool:
+        """Keep a relaxed stage only when it adds a hit the answer does not have."""
+        fresh = [row for row in rows if row[0] not in seen]
+        if not fresh:
+            return False
+        seen.update(row[0] for row in fresh)
+        lists.append(fresh)
+        return True
+
+    if _has_vocab(con):
+        for index, term in enumerate(terms):
+            if len(seen) >= limit:
+                break
+            fixed = _corrections(con, term, candidates)
+            if not fixed:
+                continue
+            rest = terms[:index] + terms[index + 1:]
+            match = _match_any(fixed) + (" AND " + _match_all(rest) if rest else "")
+            if take(_rank(con, match, limit, space, status)):
+                notes.append(f'corrected "{term}" to "{fixed[0]}"')
+                break
+    if len(terms) > 1 and len(seen) < limit:
+        for index in range(len(terms)):
+            rest = terms[:index] + terms[index + 1:]
+            if take(_rank(con, _match_all(rest), limit, space, status)):
+                notes.append(f'dropped "{terms[index]}"')
+                break
+    return _fuse(lists, limit), "; ".join(notes)
+
+
 def cmd_search(args) -> int:
     kb = Path(args.kb).expanduser()
     if not kb.exists():
         print(f"error: no KB at {kb}", file=sys.stderr)
         return 2
-    db = ensure_fts(kb)
-    terms = [t for t in re.findall(r"[\w-]+", " ".join(args.query), re.UNICODE) if len(t) > 1]
+    terms = search_terms(args.query)
     if not terms:
         print("error: empty query", file=sys.stderr)
         return 2
-    match = " AND ".join(f'"{t}"*' for t in terms)
-    sql = ("SELECT m.id, m.title, m.space, m.path, m.source_updated, m.status, m.review_after,"
-           " snippet(fts, 2, '«', '»', ' … ', 18) AS snip"
-           " FROM fts JOIN meta m ON m.id = fts.id WHERE fts MATCH ?")
-    params = [match]
-    if args.space:
-        sql += " AND m.space LIKE ?"
-        params.append(f"%{args.space}%")
-    if args.status:
-        sql += " AND m.status = ?"
-        params.append(args.status)
-    sql += " ORDER BY bm25(fts, 8.0, 1.0) LIMIT ?"
-    params.append(args.n)
+    if getattr(args, "reuse_index", False):
+        db = kb_layout(kb)["db"]
+        if not db.exists():
+            print(f"error: no search index at {db}", file=sys.stderr)
+            return 2
+    else:
+        db = ensure_fts(kb)
     con = sqlite3.connect(db)
     try:
-        rows = con.execute(sql, params).fetchall()
-    except sqlite3.OperationalError:
-        rows = []
-    con.close()
-    if not rows:
+        rows, note = search_con(con, terms, args.n, args.space, args.status, args.fuzzy)
+    finally:
+        con.close()
+    cleaned = [(rid, title, space, path, upd, status, review,
+                re.sub(r"\s+", " ", snip or "").strip())
+               for rid, title, space, path, upd, status, review, snip in rows]
+    if args.json:
+        print(json.dumps({
+            "hits": [{"id": rid, "title": title, "space": space, "path": path,
+                      "updated": upd, "status": status, "review_after": review,
+                      "snippet": snip}
+                     for rid, title, space, path, upd, status, review, snip in cleaned],
+            "note": note,
+        }, ensure_ascii=False))
+        return 0
+    if not cleaned:
         print("no matches")
         return 0
-    for rid, title, space, path, upd, status, review, snip in rows:
+    for rid, title, space, path, upd, status, review, snip in cleaned:
         flags = []
         if status and status != "current":
             flags.append(status.upper())
@@ -2844,8 +3015,9 @@ def cmd_search(args) -> int:
         flag = f" [{' ✕ '.join(flags)}]" if flags else ""
         print(f"\n{title}  ({space}){flag}")
         print(f"  id={rid}  updated={upd or '?'}  file={path}")
-        snip = re.sub(r"\s+", " ", snip or "").strip()
         print(f"  {snip}")
+    if note:
+        print(f"\nnote: {note}")
     print()
     return 0
 
@@ -4289,6 +4461,11 @@ def main(argv=None) -> int:
     p.add_argument("-n", type=int, default=8)
     p.add_argument("--space", default="")
     p.add_argument("--status", default="")
+    p.add_argument("--fuzzy", action="store_true",
+                   help="relax a query that matches too little: correct a term, else drop one")
+    p.add_argument("--json", action="store_true", help="print the hits as one JSON line")
+    p.add_argument("--reuse-index", action="store_true",
+                   help="search the index as it is instead of rebuilding a stale one")
     p.set_defaults(func=cmd_search)
 
     p = sub.add_parser("get", help="print one article")

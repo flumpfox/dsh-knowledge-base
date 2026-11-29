@@ -168,3 +168,50 @@ An article records where it came from, so changing the folder or the repository 
 make the base claim a vault that never produced it. The location is read-only while the base holds
 articles, unlocks when the base is cleared, and stays frozen for an imported base — the same rule as a
 Confluence base URL, with `error.locationLocked` instead of `error.baseUrlLocked`.
+
+### A search relaxes only after a strict pass
+
+A literal query comes first: every word as a prefix, joined by AND, ranked by bm25 with the title
+weighted eight times. Only when that fills fewer hits than the caller asked for does the search
+correct one term to the nearest indexed word (one edit, most frequent first) and, failing that, drop
+one term. Strict hits keep their order, relaxed hits fill the rest, and the answer says so in a note.
+
+The order is the result of measurement, not taste. On a 1 774-article and a 33 238-article base with
+one character mistyped in one of three words, the strict stage put the target article in the first
+six hits for 5 % of queries, dropping the mistyped term for 75-88 %, correcting it for 88-97 %.
+Correcting and then filling with the dropped-term answer was never worse than either alone, while an
+unweighted reciprocal-rank fusion of the same two lists was worse than the correction on the small
+base. `engine/tests/fuzzy_bench.py` holds the procedure and the numbers; a change to the stages
+belongs there first.
+
+### The vocabulary is a table, not a scan
+
+Correcting a term needs the indexed words, and a search cannot afford to walk a 245 000-term
+vocabulary: on the 33 238-article base that scan costs 1.3 s, while five indexed lookups over the
+thousand strings one edit away cost about a millisecond. The index therefore carries
+`vocab(term, freq)`, built in one pass after the FTS table and about 5 MB on that base (+1.8 %), and
+the layout version moved to 4. An index without the table is still searchable: the search answers
+strictly until the next import or `kb.py index`, which is why the plugin's engine call uses
+`--reuse-index` and never rebuilds inside a tool call.
+
+### Three correction candidates are enough
+
+Raising the number of one-edit candidates from three to five changed recall@6 by nothing on the
+1 774-article base (88.3 %), the 33 238-article base (97.3 %) and the 129-note vault (99.2 %); eight
+candidates added 0.4 pp on the largest base, inside the sampling error of 300 cases. The right word is
+almost always the most frequent candidate - it was the first candidate in 93.7-97.6 % of the cases, and
+the stand prints that share - so a longer list only adds words that the other terms then filter out
+anyway. What the relaxation still misses is ranking, not candidate generation: with the same
+cases the product reaches 97.3 % recall@20 on the small base against 88.3 % at six, so the target is
+usually present and below the cut. Latency does not notice either setting, but a shorter expression is
+cheaper to parse, so the default stays at three.
+
+### A miss is a local line, not a counter in the cloud
+
+An empty answer and an answer that only a typo correction produced are appended to
+`search-misses.jsonl` next to the registry, one JSON line with the query, the sources, the hit count
+and the time. The file never holds article text, stays on the machine, rotates to `.old` at 1 MB, and
+a failed write is swallowed so a search never fails over telemetry. The point is to make the corpus
+gaps measurable without sending queries anywhere: the file can be read with `jq` or `Get-Content`, and
+`kb_status` shows how many lines are waiting. Logging every relaxed answer instead would have buried
+the signal: a narrow but correct query relaxes all the time, a miss and a recovered typo do not.

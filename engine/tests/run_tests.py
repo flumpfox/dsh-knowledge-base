@@ -80,6 +80,11 @@ def reset():
                 pass
 
         shutil.rmtree(WORK, onerror=force)
+    if WORK.exists():
+        # A directory the current user cannot delete (a sandbox ACL, another
+        # process holding a file) would otherwise surface as a confusing
+        # FileExistsError from mkdir.
+        raise SystemExit(f"cannot clear {WORK}: remove it by hand and run again")
     WORK.mkdir(parents=True)
 
 
@@ -1018,6 +1023,33 @@ def main():
                 server.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 server.kill()
+
+    print("case 27: the search stand measures itself")
+    r = subprocess.run([PY, str(HERE / "fuzzy_bench.py"), "--selftest"],
+                       capture_output=True, text=True, encoding="utf-8")
+    check("the stand passes its selftest", r.returncode == 0, (r.stdout + r.stderr)[-600:])
+    r = subprocess.run([PY, str(HERE / "fuzzy_bench.py"), "--kb", str(WORK / "kb"),
+                        "--samples", "3", "--min-df", "1"],
+                       capture_output=True, text=True, encoding="utf-8")
+    check("the stand runs against an imported base",
+          r.returncode == 0 and "recall" in r.stdout, (r.stdout + r.stderr)[-600:])
+
+    print("case 28: a mistyped term is corrected only when asked")
+    r = run("search", "--json", "pgbounser")
+    check("a typo matches nothing strictly", r.returncode == 0 and '"hits": []' in r.stdout,
+          (r.stdout + r.stderr)[-300:])
+    r = run("search", "--fuzzy", "--reuse-index", "--json", "pgbounser")
+    check("the typo is corrected with --fuzzy",
+          r.returncode == 0 and "pgbouncer" in r.stdout.lower(), (r.stdout + r.stderr)[-400:])
+    check("the answer says that it was corrected", "corrected" in r.stdout, r.stdout[-300:])
+    con = sqlite3.connect(WORK / "kb" / "kb.sqlite")
+    try:
+        vocab = con.execute("select count(*) from main.vocab").fetchone()[0]
+        version = con.execute("pragma user_version").fetchone()[0]
+    finally:
+        con.close()
+    check("the index carries a vocabulary", vocab > 20, str(vocab))
+    check("the index records its layout version", version == engine.FTS_VERSION, str(version))
 
     print()
     if failures:

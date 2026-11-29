@@ -1,6 +1,6 @@
 {
   "name": "@flumpfox/dsh-knowledge-base",
-  "version": "1.2.1",
+  "version": "1.3.0",
   "private": true,
   "type": "module",
   "description": "Builds local knowledge bases for the DSH agent from external knowledge sources. Confluence Server / Data Center (REST API or an HTML export), Jira Server / Data Center (REST API 2 with JQL), and Obsidian vaults (a local folder or a git repository) are supported. Per-source bases, workspace source sets, scheduled imports, and search/read/review/health tools with provenance.",
@@ -44,7 +44,7 @@
     }
   },
   "scripts": {
-    "test": "node --test tests/core.test.js tests/registry.test.js tests/boot.test.js tests/routes.test.js"
+    "test": "node --test tests/core.test.js tests/registry.test.js tests/boot.test.js tests/routes.test.js tests/search.test.js"
   },
   "peerDependencies": {
     "@deepseek-ai/dsh-tools": ">=0.2.2-rc.1 <0.3.0"

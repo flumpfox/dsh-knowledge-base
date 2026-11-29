@@ -6,6 +6,7 @@ __pycache__/
 raw/
 kb.sqlite
 _work/
+_bench/
 _api-probe/
 dist/
 .env
