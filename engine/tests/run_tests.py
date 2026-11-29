@@ -979,10 +979,17 @@ def main():
         bare = http_root / "repo.git"
         init = subprocess.run([git_bin, "init", "--bare", "-q", str(bare)],
                               capture_output=True, text=True, encoding="utf-8")
+        # `git init` points HEAD at the machine's default branch (still `master`
+        # on a bare runner without a global config), while the test pushes
+        # `main`. Without this the clone checks out nothing and the import finds
+        # no notes — it passed only where `init.defaultBranch=main` was set.
+        head = subprocess.run([git_bin, "-C", str(bare), "symbolic-ref", "HEAD", "refs/heads/main"],
+                              capture_output=True, text=True, encoding="utf-8")
         push = subprocess.run([git_bin, "-C", str(repo), "push", "-q", str(bare), "main"],
                               capture_output=True, text=True, encoding="utf-8")
-        check("a bare repository is prepared", init.returncode == 0 and push.returncode == 0,
-              (init.stderr + push.stderr)[-300:])
+        check("a bare repository is prepared",
+              init.returncode == 0 and head.returncode == 0 and push.returncode == 0,
+              (init.stderr + head.stderr + push.stderr)[-300:])
         server = subprocess.Popen(
             [PY, str(HERE / "mock_git_http.py"), "--root", str(http_root), "--port", "0"],
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, encoding="utf-8")
