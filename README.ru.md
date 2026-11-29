@@ -6,7 +6,7 @@ Data Center** (REST API 2 и JQL-запрос) и **хранилище Obsidian*
 git-репозиторий, с frontmatter, `[[вики-ссылками]]` и вложениями.
 
 ![Лицензия: MIT](https://img.shields.io/badge/license-MIT-green.svg)
-![Версия](https://img.shields.io/badge/version-1.2.0-blue.svg)
+![Версия](https://img.shields.io/badge/version-1.2.1-blue.svg)
 ![DSH](https://img.shields.io/badge/DSH-0.2.2--rc.x-orange.svg)
 ![CI](https://github.com/flumpfox/dsh-knowledge-base/actions/workflows/ci.yml/badge.svg)
 
@@ -103,7 +103,7 @@ npm run check-secrets    # проверка дерева и пакета пер�
 - [docs/ARCHITECTURE.ru.md](docs/ARCHITECTURE.ru.md) — компоненты и потоки данных.
 - [docs/DECISIONS.ru.md](docs/DECISIONS.ru.md) — почему устройство именно такое.
 - [docs/FAQ.ru.md](docs/FAQ.ru.md) — вопросы, которые возникают на практике.
-- [docs/UPGRADING.ru.md](docs/UPGRADING.ru.md) — переход установки на 1.2.0.
+- [docs/UPGRADING.ru.md](docs/UPGRADING.ru.md) — переход установки на 1.2.1.
 - [CHANGELOG.ru.md](CHANGELOG.ru.md) — что изменилось от релиза к релизу.
 
 ## Область и ограничения

@@ -67,6 +67,12 @@ A base restored from an archive keeps the location it came with, and that locati
 create a new source to point at a vault on this machine. Clearing the base of an ordinary Obsidian
 source releases its location, just like clearing a Confluence base releases its URL.
 
+## From 1.2.0 to 1.2.1
+
+Nothing to migrate: the base format, the registry file, the credential keys and every engine
+argument are unchanged. Reinstall the bundle if you want the corrected preview image; existing
+sources and bases keep working as they are.
+
 ## From an earlier 1.x release
 
 Pull the repository, run `npm test` and `npm run pack`, install the new bundle and restart the app

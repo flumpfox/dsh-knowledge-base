@@ -6,7 +6,7 @@ Server / Data Center**, over REST API 2 and a JQL query, and an **Obsidian vault
 or a git repository, with frontmatter, `[[wikilinks]]` and attachments.
 
 ![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)
-![Version](https://img.shields.io/badge/version-1.2.0-blue.svg)
+![Version](https://img.shields.io/badge/version-1.2.1-blue.svg)
 ![DSH](https://img.shields.io/badge/DSH-0.2.2--rc.x-orange.svg)
 ![CI](https://github.com/flumpfox/dsh-knowledge-base/actions/workflows/ci.yml/badge.svg)
 
@@ -98,7 +98,7 @@ with `set_bundle`; the linked code reloads without a restart, client changes nee
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — components and data flow.
 - [docs/DECISIONS.md](docs/DECISIONS.md) — why the design is what it is.
 - [docs/FAQ.md](docs/FAQ.md) — the questions that come up in practice.
-- [docs/UPGRADING.md](docs/UPGRADING.md) — moving an installation to 1.2.0.
+- [docs/UPGRADING.md](docs/UPGRADING.md) — moving an installation to 1.2.1.
 - [CHANGELOG.md](CHANGELOG.md) — what changed per release.
 
 ## Scope and limitations

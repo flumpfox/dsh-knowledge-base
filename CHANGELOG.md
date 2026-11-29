@@ -3,6 +3,14 @@
 Public releases start here. Earlier 2.x iterations were private pre-public builds and are not part
 of this history (their notes live in the private repository).
 
+## 1.2.1 — 2026-11-29
+
+### Fixed
+
+- **The preview diagram shows Obsidian as a supported source.** The image still labelled it
+  "planned" and the footer said "Jira and Obsidian planned". Only `plugin/docs/preview.svg`
+  changed: the engine, the settings page and the base format are identical to 1.2.0.
+
 ## 1.2.0 — 2026-11-29
 
 ### Added

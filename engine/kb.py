@@ -71,7 +71,7 @@ except Exception:
 # constants
 # --------------------------------------------------------------------------
 
-VERSION = "1.2.0"
+VERSION = "1.2.1"
 
 VOID = {
     "area", "base", "br", "col", "embed", "hr", "img", "input", "link",
