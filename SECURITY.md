@@ -21,10 +21,16 @@ within a week and to agree on a disclosure date with you.
 - Git credentials for an Obsidian repository (a token or a login and password): they must not reach
   argv, the registry, a log line or an exported archive, and the address must not be able to smuggle
   options into `git`.
+- Rocket.Chat credentials (a personal access token and the user id it belongs to): the token must
+  not reach argv, the registry, a log line or an exported archive; the user id is public registry
+  data and is not a secret.
 
 ## What is not in scope
 
-- Vulnerabilities in Confluence itself or in your Confluence configuration.
+- Vulnerabilities in Confluence, Jira or Rocket.Chat themselves, or in your configuration of them.
+- An expired or otherwise invalid TLS certificate on a server, and the source's "Ignore TLS
+  certificate errors" switch: turning verification off is a deliberate operator choice, not a
+  plugin vulnerability. A switch that affects another source, or cannot be turned off, would be one.
 - The accuracy of the imported content; the base mirrors what the server returned.
 - An exported archive is not encrypted: it holds articles and attachments, and anyone with the file
   can read them. It contains no credentials.

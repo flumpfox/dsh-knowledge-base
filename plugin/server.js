@@ -6,13 +6,15 @@
  * an import can only ever tombstone pages of its own source. One source is the
  * default; a workspace may instead bind an ordered set of sources.
  *
- * Three source kinds drive the same engine:
+ * Four source kinds drive the same engine:
  *   confluence — a Server / Data Center URL with a token (`Bearer`) or a user
  *                and password (`Basic`), or an HTML export zip on disk;
  *   jira       — a Server / Data Center URL with a token or a user and password,
  *                narrowed by projects or a JQL query;
  *   obsidian   — a local vault folder or a git repository, read whole on every
- *                run; a private repository takes a token or a user and password.
+ *                run; a private repository takes a token or a user and password;
+ *   rocketchat — a Rocket.Chat URL with a personal access token and its user id,
+ *                narrowed by channels; a thread and a channel-day are articles.
  *
  * `kb.py --progress` prints `PROGRESS <done>/<total> <space>` on stderr; those
  * lines feed `GET …/job`, which the page polls while an import runs.
@@ -20,6 +22,7 @@
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync, chmodSync } from 'node:fs'
+import { request as nodeHttpsRequest } from 'node:https'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -41,6 +44,7 @@ const LANGUAGES = new Set(['en', 'ru'])
 const CREDENTIAL_ENV = [
   'CONFLUENCE_TOKEN', 'CONFLUENCE_PASSWORD', 'JIRA_TOKEN', 'JIRA_PASSWORD',
   'OBSIDIAN_GIT_TOKEN', 'OBSIDIAN_GIT_USER', 'OBSIDIAN_GIT_PASSWORD',
+  'ROCKETCHAT_TOKEN', 'ROCKETCHAT_USER_ID',
 ]
 const PLUGIN_DIR = fileURLToPath(new URL('.', import.meta.url))
 // One version for the package, the User-Agent and the report header.
@@ -269,7 +273,14 @@ async function resolveAuth(ctx, source) {
     return { kind: 'basic', user, password, configured: Boolean(user && password), code: 'error.basicMissing' }
   }
   const token = payload?.auth === 'token' ? payload.token || '' : ''
-  return { kind: 'bearer', token, configured: Boolean(token), code: 'error.tokenMissing' }
+  // A Rocket.Chat request needs the user id as well; it is public and lives in
+  // the registry, not in the credential record.
+  const userId = source.type === 'rocketchat' ? String(source.userId || '') : ''
+  const configured = Boolean(token) && (source.type !== 'rocketchat' || Boolean(userId))
+  return {
+    kind: 'bearer', token, userId, configured,
+    code: source.type === 'rocketchat' ? 'error.rcMissing' : 'error.tokenMissing',
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -306,7 +317,12 @@ export function translator(language) {
 
 function authHeaders(auth) {
   const headers = { accept: 'application/json', 'user-agent': `dsh-knowledge-base/${pluginVersion()}` }
-  if (auth?.token) {
+  if (auth?.userId) {
+    // Rocket.Chat: a personal access token is valid only together with the id of
+    // the user it was issued for, and both travel in headers, never in a URL.
+    headers['x-auth-token'] = auth.token ?? ''
+    headers['x-user-id'] = auth.userId
+  } else if (auth?.token) {
     headers.authorization = 'Bearer ' + auth.token
   } else if (auth?.user) {
     const pair = Buffer.from(`${auth.user}:${auth.password ?? ''}`, 'utf8').toString('base64')
@@ -316,13 +332,50 @@ function authHeaders(auth) {
 }
 
 /**
+ * One request to a source server, following the source's TLS policy.
+ *
+ * `fetch` has no per-request switch for certificate verification, so the one
+ * case that needs it — an internal server whose certificate is expired or
+ * self-signed — goes through `node:https` with `rejectUnauthorized: false`.
+ * The result mimics the part of a fetch response this file reads.
+ */
+function serverFetch(url, { headers = {}, insecure = false } = {}) {
+  const target = new URL(url)
+  if (!insecure || target.protocol !== 'https:') return fetch(url, { headers })
+  return new Promise((resolve, reject) => {
+    const request = nodeHttpsRequest(target, {
+      method: 'GET',
+      headers,
+      // Explicit and per request: the rest of the Host keeps full verification.
+      rejectUnauthorized: false,
+    }, response => {
+      const chunks = []
+      response.on('data', chunk => chunks.push(chunk))
+      response.on('end', () => {
+        const body = Buffer.concat(chunks).toString('utf8')
+        const status = response.statusCode ?? 0
+        resolve({
+          ok: status >= 200 && status < 300,
+          status,
+          text: async () => body,
+          json: async () => JSON.parse(body),
+        })
+      })
+    })
+    request.on('error', reject)
+    request.end()
+  })
+}
+
+/**
  * Who the server thinks we are. Confluence answers `type: 'anonymous'` when it
  * ignored the credentials, which is the only reliable way to tell "the token is
  * not accepted here" from "this account sees no spaces".
  */
-async function whoami(base, auth) {
+async function whoami(base, auth, insecure = false) {
   try {
-    const response = await fetch(`${base}/rest/api/user/current`, { headers: authHeaders(auth) })
+    const response = await serverFetch(`${base}/rest/api/user/current`,
+      { headers: authHeaders(auth), insecure })
     if (!response.ok) return null
     const payload = await response.json()
     return { type: String(payload?.type || ''), username: String(payload?.username || '') }
@@ -332,8 +385,9 @@ async function whoami(base, auth) {
 }
 
 /** Jira projects stand where Confluence spaces stand: the container of an article. */
-async function fetchProjects(base, auth) {
-  const response = await fetch(`${base}/rest/api/2/project`, { headers: authHeaders(auth) })
+async function fetchProjects(base, auth, insecure = false) {
+  const response = await serverFetch(`${base}/rest/api/2/project`,
+    { headers: authHeaders(auth), insecure })
   if (!response.ok) {
     const detail = (await response.text().catch(() => '')).slice(0, 200)
     const error = new Error(`Jira answered ${response.status}${detail ? ': ' + detail : ''}`)
@@ -353,13 +407,56 @@ async function fetchProjects(base, auth) {
     }))
 }
 
-async function fetchSpaces(base, auth, type = 'confluence') {
-  if (type === 'jira') return fetchProjects(base, auth)
+/** The channels a Rocket.Chat account can read: public ones and its own groups. */
+async function fetchChannels(base, auth, insecure = false) {
+  const out = []
+  const seen = new Set()
+  for (const [endpoint, key] of [['channels.list', 'channels'], ['groups.list', 'groups']]) {
+    let offset = 0
+    for (let guard = 0; guard < 100; guard += 1) {
+      const response = await serverFetch(
+        `${base}/api/v1/${endpoint}?count=100&offset=${offset}`,
+        { headers: authHeaders(auth), insecure },
+      )
+      if (!response.ok) {
+        const detail = (await response.text().catch(() => '')).slice(0, 200)
+        const error = new Error(`Rocket.Chat answered ${response.status}${detail ? ': ' + detail : ''}`)
+        error.code = response.status === 401 || response.status === 403
+          ? 'error.authRejected' : 'error.connection.http'
+        error.status = response.status
+        throw error
+      }
+      const payload = await response.json().catch(() => ({}))
+      const rows = Array.isArray(payload?.[key]) ? payload[key] : []
+      let fresh = 0
+      for (const row of rows) {
+        const id = String(row?._id || '')
+        if (!id || seen.has(id)) continue
+        seen.add(id)
+        out.push({
+          key: id,
+          name: '#' + String(row.name || id),
+          type: endpoint === 'groups.list' ? 'private' : 'channel',
+          messages: Number(row.msgs) || 0,
+        })
+        fresh += 1
+      }
+      // A server may cap the page size, so a short page is not the end.
+      if (!rows.length || !fresh || offset > 100000) break
+      offset += rows.length
+    }
+  }
+  return out
+}
+
+async function fetchSpaces(base, auth, type = 'confluence', insecure = false) {
+  if (type === 'jira') return fetchProjects(base, auth, insecure)
+  if (type === 'rocketchat') return fetchChannels(base, auth, insecure)
   const out = []
   let start = 0
   for (let guard = 0; guard < 40; guard += 1) {
     const target = `${base}/rest/api/space?type=global&type=personal&limit=100&start=${start}`
-    const response = await fetch(target, { headers: authHeaders(auth) })
+    const response = await serverFetch(target, { headers: authHeaders(auth), insecure })
     if (!response.ok) {
       const detail = (await response.text().catch(() => '')).slice(0, 200)
       const error = new Error(`Confluence answered ${response.status}${detail ? ': ' + detail : ''}`)
@@ -379,13 +476,39 @@ async function fetchSpaces(base, auth, type = 'confluence') {
 }
 
 /** Fail loudly when the server ignored the credentials instead of a silent empty list. */
-async function requireIdentity(base, auth, type = 'confluence') {
+async function requireIdentity(base, auth, type = 'confluence', insecure = false) {
+  if (type === 'rocketchat') {
+    // `/me` is the only endpoint that answers for a token pair, and a rejected
+    // pair is a 401; there is no anonymous fallback to mistake for "no channels".
+    let response
+    try {
+      response = await serverFetch(`${base}/api/v1/me`,
+        { headers: authHeaders(auth), insecure })
+    } catch (error) {
+      const failure = new Error(`cannot reach ${base}: ${error?.message ?? error}`)
+      failure.code = 'error.connection.http'
+      throw failure
+    }
+    const payload = await response.json().catch(() => ({}))
+    if (response.status === 401 || response.status === 403 || payload?.success === false) {
+      const error = new Error('anonymous')
+      error.code = 'error.authRejected'
+      throw error
+    }
+    if (!response.ok) {
+      const error = new Error(`Rocket.Chat answered ${response.status}`)
+      error.code = 'error.connection.http'
+      throw error
+    }
+    return { type: 'known', username: String(payload?.username || payload?.name || '') }
+  }
   if (type === 'jira') {
     // Jira has no anonymous answer to `/myself`: a token it does not accept is a
     // 401, and a 401 is a refusal, not "this account sees no projects".
     let response
     try {
-      response = await fetch(`${base}/rest/api/2/myself`, { headers: authHeaders(auth) })
+      response = await serverFetch(`${base}/rest/api/2/myself`,
+        { headers: authHeaders(auth), insecure })
     } catch (error) {
       const failure = new Error(`cannot reach ${base}: ${error?.message ?? error}`)
       failure.code = 'error.connection.http'
@@ -404,7 +527,7 @@ async function requireIdentity(base, auth, type = 'confluence') {
     const payload = await response.json().catch(() => ({}))
     return { type: 'known', username: String(payload?.displayName || payload?.name || '') }
   }
-  const identity = await whoami(base, auth)
+  const identity = await whoami(base, auth, insecure)
   if (identity && identity.type === 'anonymous') {
     const error = new Error('anonymous')
     error.code = 'error.authRejected'
@@ -786,6 +909,7 @@ function spawnImport(source, { mode, locale, auth }) {
   for (const key of CREDENTIAL_ENV) delete env[key]
   const jira = source.type === 'jira'
   const obsidian = source.type === 'obsidian'
+  const rocketchat = source.type === 'rocketchat'
   // A stop request is a file, because Windows has no signal a handler can catch:
   // `kill` there is TerminateProcess, which loses the whole run. The marker is
   // cleared before every start, so a crash cannot poison the next run.
@@ -799,7 +923,9 @@ function spawnImport(source, { mode, locale, auth }) {
   }
   // Secrets travel through the environment, never argv (process list, logs); the
   // Basic user name is not a secret and the engine takes it as a `fetch` flag.
-  if (source.source === 'api' && auth?.kind === 'bearer' && auth.token) {
+  if (rocketchat && auth?.token) {
+    env.ROCKETCHAT_TOKEN = auth.token
+  } else if (source.source === 'api' && auth?.kind === 'bearer' && auth.token) {
     env[jira ? 'JIRA_TOKEN' : 'CONFLUENCE_TOKEN'] = auth.token
   }
   if (source.source === 'api' && auth?.kind === 'basic' && auth.user) {
@@ -828,6 +954,19 @@ function spawnImport(source, { mode, locale, auth }) {
     }
     const spaces = source.spacesAll ? [] : (source.spaces || [])
     if (spaces.length) args.push('--spaces', spaces.join(','))
+  } else if (rocketchat) {
+    const base = normalizeBaseUrl(source.baseUrl)
+    // The user id is not a secret and travels as a flag; the token arrives in
+    // ROCKETCHAT_TOKEN above. Channels are ids, so a rename cannot silently
+    // repoint the selection at another room.
+    args.push('fetch', '--kind', 'rocketchat', '--url', base,
+      '--user', String(source.userId || '').trim(),
+      '--progress', '--cancel-file', cancelFile)
+    const spaces = source.spacesAll ? [] : (source.spaces || [])
+    if (spaces.length) args.push('--spaces', spaces.join(','))
+    if (mode === 'incremental' && source.lastSuccess) {
+      args.push('--since', String(source.lastSuccess).slice(0, 10))
+    }
   } else if (source.source === 'api') {
     const base = normalizeBaseUrl(source.baseUrl)
     args.push('fetch', '--url', base, '--progress')
@@ -854,6 +993,10 @@ function spawnImport(source, { mode, locale, auth }) {
     const spaces = source.spacesAll ? [] : (source.spaces || [])
     if (spaces.length) args.push('--spaces', spaces.join(','))
   }
+
+  // An expired or self-signed certificate is accepted only when the source says
+  // so; the flag means the same thing to every REST source.
+  if (source.source === 'api' && source.insecure) args.push('--insecure')
 
   return new Promise((resolve, reject) => {
     const proc = spawn(pythonPath(), args, { env, windowsHide: true })
@@ -982,7 +1125,7 @@ async function startImportLocked(ctx, source, { full, locale }) {
     }
     // Never start a pull the server will answer anonymously: it would import
     // nothing and report success.
-    await requireIdentity(checked.value, auth, source.type)
+    await requireIdentity(checked.value, auth, source.type, Boolean(source.insecure))
     if (source.type === 'jira') {
       // Without a project selection and without a query the Jira pass would read
       // the whole instance, which is never what "import" should mean.
@@ -995,7 +1138,7 @@ async function startImportLocked(ctx, source, { full, locale }) {
       }
     } else if (!source.spacesAll && (source.spaces || []).length === 0) {
       const error = new Error('no spaces')
-      error.code = 'error.noSpaces'
+      error.code = source.type === 'rocketchat' ? 'error.rcNoChannels' : 'error.noSpaces'
       throw error
     }
   } else {
@@ -1055,7 +1198,9 @@ function cancelImport(sourceId) {
   }
   const marker = cancelMarkers.get(sourceId)
   const firstPress = !job.cancelling
-  const graceful = firstPress && marker && (job.type === 'jira' || job.type === 'obsidian')
+  const graceful = firstPress
+    && marker
+    && (job.type === 'jira' || job.type === 'obsidian' || job.type === 'rocketchat')
   job.cancelling = true
   if (graceful) {
     // Stop at the next page boundary and keep what is already written, on every
@@ -1185,6 +1330,9 @@ function requestOrigin(webServer) {
 }
 
 const INSPECT_CODES = {
+  'rc-auth': 'error.rcAuth',
+  'rc-http': 'error.rcHttp',
+  'rc-empty': 'error.rcEmpty',
   'file-missing': 'error.fileMissing',
   'file-empty': 'error.fileEmpty',
   'file-not-zip': 'error.fileNotZip',
@@ -1244,8 +1392,12 @@ function publicSource(source, registry, extra = {}) {
     gitUrl: source.gitUrl,
     gitRef: source.gitRef,
     gitSubdir: source.gitSubdir,
+    // The Rocket.Chat user id belongs with the origin: a base of chat messages
+    // records whose view of the channels it holds.
+    userId: source.userId,
     spaces: source.spaces,
     spacesAll: source.spacesAll,
+    insecure: Boolean(source.insecure),
     jql: source.jql,
     kindLocked: kindLockedFor(source),
     locationLocked: locationLockedFor(source),
@@ -1307,10 +1459,12 @@ function sourceList(registry) {
     vaultPath: source.vaultPath,
     gitUrl: source.gitUrl,
     gitRef: source.gitRef,
+    userId: source.userId,
     jql: source.jql,
     root: source.root,
     isDefault: source.id === registry.defaultId,
     imported: Boolean(source.imported),
+    insecure: Boolean(source.insecure),
     urlLocked: urlLockedFor(source),
     articleCount: countArticles(source.root),
     lastSuccess: source.lastSuccess,
@@ -1656,9 +1810,11 @@ function exportMetadata(source) {
     gitUrl: source.gitUrl,
     gitRef: source.gitRef,
     gitSubdir: source.gitSubdir,
+    userId: source.userId,
     jql: source.jql,
     spaces: source.spaces,
     spacesAll: Boolean(source.spacesAll),
+    insecure: Boolean(source.insecure),
     schedule: source.schedule,
     locale: source.locale,
     lastSuccess: source.lastSuccess,
@@ -1692,7 +1848,9 @@ async function importBase(registry, filePath) {
   const name = String(meta.name || '').trim() || 'Imported'
   const id = uniqueId(name, registry.sources.map(source => source.id))
   const root = join(kbHome(), id)
-  const type = meta.type === 'jira' ? 'jira' : meta.type === 'obsidian' ? 'obsidian' : 'confluence'
+  const type = meta.type === 'jira' ? 'jira'
+    : meta.type === 'obsidian' ? 'obsidian'
+      : meta.type === 'rocketchat' ? 'rocketchat' : 'confluence'
   const kind = type === 'obsidian'
     ? (meta.source === 'git' ? 'git' : 'folder')
     : (meta.source === 'file' ? 'file' : 'api')
@@ -1724,9 +1882,11 @@ async function importBase(registry, filePath) {
     gitUrl: String(meta.gitUrl || ''),
     gitRef: String(meta.gitRef || ''),
     gitSubdir: String(meta.gitSubdir || ''),
+    userId: String(meta.userId || ''),
     jql: String(meta.jql || ''),
     spaces: Array.isArray(meta.spaces) ? meta.spaces.map(String).slice(0, 2000) : [],
     spacesAll: Boolean(meta.spacesAll),
+    insecure: Boolean(meta.insecure),
     schedule: meta.schedule && typeof meta.schedule === 'object' ? meta.schedule : {},
     locale: LANGUAGES.has(meta.locale) ? meta.locale : 'en',
     lastSuccess: String(meta.lastSuccess || ''),
@@ -1767,7 +1927,8 @@ export function registerSettingsUi(ctx) {
     async test(source, registry, body) {
       // The page tests the kind, the mode and the credentials it is showing, not
       // the saved ones.
-      const type = ['jira', 'confluence', 'obsidian'].includes(body.type) ? body.type : source.type
+      const type = ['jira', 'confluence', 'obsidian', 'rocketchat'].includes(body.type)
+        ? body.type : source.type
       if (type === 'obsidian') {
         const kind = (body.source ?? source.source) === 'git' ? 'git' : 'folder'
         if (kind === 'folder') {
@@ -1827,7 +1988,8 @@ export function registerSettingsUi(ctx) {
           unsorted: 0,
         }
       }
-      const kind = type === 'jira' ? 'api' : ((body.source ?? source.source) === 'file' ? 'file' : 'api')
+      const kind = type === 'jira' || type === 'rocketchat'
+        ? 'api' : ((body.source ?? source.source) === 'file' ? 'file' : 'api')
       if (kind === 'file') {
         const path = String(body.filePath ?? source.filePath ?? '').trim()
         const result = await inspectArchive(path)
@@ -1849,6 +2011,9 @@ export function registerSettingsUi(ctx) {
       // field arrives as an empty string rather than a missing key — which used to
       // answer "save the password first" to a user who had just saved it.
       const mode = body.auth === 'basic' ? 'basic' : body.auth === 'bearer' ? 'bearer' : source.auth
+      // The page tests the TLS policy it is showing, exactly like the credentials.
+      const insecure = body.insecure === undefined
+        ? Boolean(source.insecure) : Boolean(body.insecure)
       const saved = await resolveAuth(ctx, { ...source, auth: mode })
       const typedUser = String(body.user ?? '').trim()
       const typedPassword = String(body.password ?? '')
@@ -1858,13 +2023,24 @@ export function registerSettingsUi(ctx) {
           user: typedUser || String(saved.user || '').trim(),
           password: typedPassword || String(saved.password || ''),
         }
-        : { token: typedToken || String(saved.token || '').trim() }
+        : {
+          token: typedToken || String(saved.token || '').trim(),
+          // Rocket.Chat: a typed user id is tested as typed, an empty field means
+          // the one already saved next to the token.
+          userId: type === 'rocketchat'
+            ? (String(body.userId ?? '').trim() || String(source.userId || '').trim())
+            : undefined,
+        }
       const configured = mode === 'basic'
-        ? Boolean(auth.user && auth.password) : Boolean(auth.token)
-      if (!configured) return failure(mode === 'basic' ? 'error.basicMissing' : 'error.tokenMissing')
+        ? Boolean(auth.user && auth.password)
+        : Boolean(auth.token) && (type !== 'rocketchat' || Boolean(auth.userId))
+      if (!configured) {
+        return failure(mode === 'basic' ? 'error.basicMissing'
+          : type === 'rocketchat' ? 'error.rcMissing' : 'error.tokenMissing')
+      }
       try {
-        const identity = await requireIdentity(checked.value, auth, type)
-        const spaces = await fetchSpaces(checked.value, auth, type)
+        const identity = await requireIdentity(checked.value, auth, type, insecure)
+        const spaces = await fetchSpaces(checked.value, auth, type, insecure)
         return {
           ok: true,
           source: 'api',
@@ -1914,8 +2090,8 @@ export function registerSettingsUi(ctx) {
       const auth = await resolveAuth(ctx, source)
       if (!auth.configured) return failure(auth.code)
       try {
-        await requireIdentity(checked.value, auth, source.type)
-        return { ok: true, source: 'api', type: source.type, spaces: await fetchSpaces(checked.value, auth, source.type) }
+        await requireIdentity(checked.value, auth, source.type, Boolean(source.insecure))
+        return { ok: true, source: 'api', type: source.type, spaces: await fetchSpaces(checked.value, auth, source.type, Boolean(source.insecure)) }
       } catch (error) {
         return failure(error.code || 'error.connection', { detail: String(error.message || error).slice(0, 300) })
       }

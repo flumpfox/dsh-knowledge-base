@@ -17,7 +17,7 @@ running it against a live profile.
 | Path | What it is |
 |---|---|
 | `engine/kb.py` | the engine: import, fetch, search, audit, export/import of a base |
-| `engine/tests/` | fixtures, Confluence/Jira/git-HTTP mocks, the end-to-end engine cases |
+| `engine/tests/` | fixtures, Confluence/Jira/Rocket.Chat/git-HTTP mocks, the end-to-end engine cases |
 | `plugin/` | the DSH bundle: tools, routes, settings page, locales |
 | `skill/` | the skill installed into `~/.dsh/skills/knowledge-base` |
 | `tools/` | repository scripts: tests, packaging, the secret check |

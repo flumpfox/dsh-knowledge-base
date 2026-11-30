@@ -30,6 +30,13 @@ export function blankSource(id, name = '') {
     gitRef: '',
     gitSubdir: '',
     jql: '',
+    // Rocket.Chat authenticates with a personal access token plus the id of the
+    // user it belongs to; the id is public, the token is a credential.
+    userId: '',
+    // A server with an expired or self-signed certificate can be read, but only
+    // when the user says so explicitly: the flag belongs to the source, not to a
+    // single request, so an import and the check agree.
+    insecure: false,
     spaces: [],
     spacesAll: false,
     root: '',
@@ -47,10 +54,10 @@ export function blankSource(id, name = '') {
 }
 
 const TEXT_FIELDS = ['name', 'type', 'source', 'auth', 'baseUrl', 'filePath', 'vaultPath',
-  'gitUrl', 'gitRef', 'gitSubdir', 'jql', 'root', 'lastSuccess', 'lastFull', 'lastError',
-  'taskId', 'locale']
+  'gitUrl', 'gitRef', 'gitSubdir', 'jql', 'userId', 'root', 'lastSuccess', 'lastFull',
+  'lastError', 'taskId', 'locale']
 const ONE_OF = {
-  type: ['confluence', 'jira', 'obsidian'],
+  type: ['confluence', 'jira', 'obsidian', 'rocketchat'],
   source: ['api', 'file', 'folder', 'git'],
   auth: ['bearer', 'basic'],
 }
@@ -92,9 +99,10 @@ export function normalizeSource(input, fallbackId = 'source') {
   for (const [field, allowed] of Object.entries(ONE_OF)) {
     if (!allowed.includes(source[field])) source[field] = allowed[0]
   }
-  // The transport belongs to the kind: Jira is always a server pull, a Confluence
-  // base comes from the API or an export, an Obsidian base from a folder or a repo.
-  if (source.type === 'jira') source.source = 'api'
+  // The transport belongs to the kind: Jira and Rocket.Chat are always server
+  // pulls, a Confluence base comes from the API or an export, an Obsidian base
+  // from a folder or a repo.
+  if (source.type === 'jira' || source.type === 'rocketchat') source.source = 'api'
   else if (source.type === 'obsidian') {
     if (source.source !== 'folder' && source.source !== 'git') {
       source.source = source.gitUrl ? 'git' : 'folder'
@@ -105,9 +113,13 @@ export function normalizeSource(input, fallbackId = 'source') {
   } else if (source.source !== 'file') {
     source.source = 'api'
   }
+  // A Rocket.Chat account has exactly one way in: a personal access token for a
+  // user id. There is no basic mode to choose, so the stored mode cannot drift.
+  if (source.type === 'rocketchat') source.auth = 'bearer'
   source.name = source.name.trim() || id
   source.spaces = Array.isArray(input?.spaces) ? input.spaces.map(String).slice(0, 2000) : []
   source.spacesAll = Boolean(input?.spacesAll)
+  source.insecure = Boolean(input?.insecure)
   const schedule = input?.schedule || {}
   source.schedule = {
     incrementalDays: clampDays(schedule.incrementalDays, 7),

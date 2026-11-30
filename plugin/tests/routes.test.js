@@ -23,6 +23,7 @@ const REPO = resolve(PLUGIN, '..')
 const ENGINE = join(REPO, 'engine', 'kb.py')
 const MOCK = join(REPO, 'engine', 'tests', 'mock_confluence.py')
 const JIRA_MOCK = join(REPO, 'engine', 'tests', 'mock_jira.py')
+const ROCKETCHAT_MOCK = join(REPO, 'engine', 'tests', 'mock_rocketchat.py')
 const FIXTURE = join(REPO, 'engine', 'tests', 'make_fixture.py')
 
 const PYTHON = process.env.KB_PYTHON || findPython()
@@ -49,6 +50,10 @@ let mock
 let mockUrl
 let jiraMock
 let jiraUrl
+let chatMock
+let chatUrl
+let chatTlsMock
+let chatTlsUrl
 const bodies = []
 
 /** Start the Confluence mock with extra arguments and return its base URL. */
@@ -69,6 +74,45 @@ async function startJiraMock(extra = []) {
     url: `http://127.0.0.1:${/PORT=(\d+)/.exec(first)[1]}`,
     stop: () => proc.kill(),
   }
+}
+
+/** Rocket.Chat: channels, a private group, a hidden thread reply and a file upload. */
+async function startChatMock(extra = [], secure = false) {
+  const proc = spawn(PYTHON, [ROCKETCHAT_MOCK, '--port', '0', ...extra], { stdio: ['ignore', 'pipe', 'ignore'] })
+  const first = await new Promise(done => proc.stdout.once('data', chunk => done(String(chunk))))
+  return {
+    url: `${secure ? 'https' : 'http'}://127.0.0.1:${/PORT=(\d+)/.exec(first)[1]}`,
+    stop: () => proc.kill(),
+  }
+}
+
+/**
+ * A self-signed certificate for 127.0.0.1, or null when openssl is unavailable.
+ * Generated at run time: a committed test key is still a private key.
+ */
+function makeSelfSigned(dir) {
+  mkdirSync(dir, { recursive: true })
+  const cert = join(dir, 'tls-cert.pem')
+  const key = join(dir, 'tls-key.pem')
+  const candidates = [
+    process.env.OPENSSL,
+    'openssl',
+    'C:\\Program Files\\Git\\usr\\bin\\openssl.exe',
+    '/usr/bin/openssl',
+    '/usr/local/bin/openssl',
+  ].filter(Boolean)
+  for (const openssl of candidates) {
+    try {
+      execFileSync(openssl, ['req', '-x509', '-newkey', 'rsa:2048', '-nodes',
+        '-keyout', key, '-out', cert, '-days', '1',
+        '-subj', '/CN=127.0.0.1', '-addext', 'subjectAltName=IP:127.0.0.1'],
+      { stdio: 'ignore' })
+      if (existsSync(cert) && existsSync(key)) return { cert, key }
+    } catch {
+      /* try the next candidate */
+    }
+  }
+  return null
 }
 
 function request(url, { method = 'GET', body, headers = {} } = {}) {
@@ -214,11 +258,20 @@ before(async () => {
   mockUrl = mock.url
   jiraMock = await startJiraMock()
   jiraUrl = jiraMock.url
+  chatMock = await startChatMock()
+  chatUrl = chatMock.url
+  const tls = makeSelfSigned(join(work, 'tls'))
+  if (tls) {
+    chatTlsMock = await startChatMock(['--tls-cert', tls.cert, '--tls-key', tls.key], true)
+    chatTlsUrl = chatTlsMock.url
+  }
 })
 
 after(async () => {
   mock?.stop()
   jiraMock?.stop()
+  chatMock?.stop()
+  chatTlsMock?.stop()
   if (work) rmSync(work, { recursive: true, force: true })
 })
 
@@ -1237,6 +1290,174 @@ test('a Jira import without projects or a JQL is refused, and the kind stays loc
       const now = await plugin.call('/sources/default', { method: 'POST', body: { type: 'confluence' } })
       assert.equal(now.status, 200, now.text)
       assert.equal(now.data.source.type, 'confluence')
+    } finally {
+      await plugin.close()
+    }
+  })
+})
+
+test('a Rocket.Chat source imports threads and channel-days into its own base', async () => {
+  await withHome('rocketchat', async () => {
+    const plugin = await boot({ withSchedule: true })
+    try {
+      // The token is a secret and travels in its own field; the user id is public
+      // registry data, so the page sends it with the form.
+      const checked = await plugin.call('/sources/default/test', {
+        method: 'POST',
+        body: { type: 'rocketchat', source: 'api', baseUrl: chatUrl, userId: 'u_alice', token: TOKEN },
+      })
+      assert.equal(checked.status, 200, checked.text)
+      assert.equal(checked.data.type, 'rocketchat')
+      assert.deepEqual(checked.data.spaces.map(row => row.key).sort(),
+        ['ROOMdba0000000002', 'ROOMempty000000003', 'ROOMops0000000001'])
+      assert.deepEqual(checked.data.spaces.map(row => row.name).sort(),
+        ['#archive', '#dba-team', '#ops'])
+      assert.equal(checked.data.identity.username, 'alice')
+
+      // The token belongs to one account: a mismatched id is a refusal, not an
+      // empty channel list.
+      const wrongUser = await plugin.call('/sources/default/test', {
+        method: 'POST',
+        body: { type: 'rocketchat', source: 'api', baseUrl: chatUrl, userId: 'u_bob', token: TOKEN },
+      })
+      assert.equal(wrongUser.status, 400)
+      assert.equal(wrongUser.data.error, 'error.authRejected')
+
+      // The token and the user id are one credential: a token alone cannot be
+      // tested, and saying so is better than a mysterious 401.
+      const tokenOnly = await plugin.call('/sources/default/test', {
+        method: 'POST',
+        body: { type: 'rocketchat', source: 'api', baseUrl: chatUrl, token: TOKEN },
+      })
+      assert.equal(tokenOnly.status, 400)
+      assert.equal(tokenOnly.data.error, 'error.rcMissing')
+
+      await plugin.call('/sources/default/token', { method: 'POST', body: { token: TOKEN } })
+      const saved = await plugin.call('/sources/default', {
+        method: 'POST',
+        body: {
+          name: 'Team chat', type: 'rocketchat', source: 'api', auth: 'basic',
+          baseUrl: chatUrl, userId: 'u_alice',
+          spaces: ['ROOMops0000000001', 'ROOMdba0000000002'], spacesAll: false,
+        },
+      })
+      assert.equal(saved.status, 200, saved.text)
+      assert.equal(saved.data.source.type, 'rocketchat')
+      assert.equal(saved.data.source.source, 'api')
+      assert.equal(saved.data.source.auth, 'bearer', 'Rocket.Chat has one auth mode')
+      assert.equal(saved.data.source.userId, 'u_alice')
+      assert.deepEqual([...saved.data.source.spaces].sort(), ['ROOMdba0000000002', 'ROOMops0000000001'])
+
+      const containers = await plugin.call('/sources/default/spaces')
+      assert.equal(containers.status, 200, containers.text)
+      assert.equal(containers.data.spaces.length, 3)
+
+      const started = await plugin.call('/sources/default/import', {
+        method: 'POST', body: { full: true, locale: 'en' },
+      })
+      assert.equal(started.status, 200, started.text)
+      const job = await waitForJob(plugin, current => current.state !== 'running')
+      assert.equal(job.state, 'done', JSON.stringify(job.error))
+      assert.equal(job.type, 'rocketchat')
+      assert.equal(job.stats.added, 7, JSON.stringify(job.stats))
+
+      const state = await plugin.call('/sources/default/state')
+      assert.equal(state.data.articleCount, 7)
+      assert.equal(state.data.kindLocked, true, 'a base with articles freezes its kind')
+
+      const base = join(process.env.KB_DIR, 'default')
+      const manifest = readFileSync(join(base, 'MANIFEST.jsonl'), 'utf8')
+        .split('\n').filter(Boolean).map(line => JSON.parse(line))
+      const thread = manifest.find(entry => entry.id === 'mOpsThread1')
+      assert.ok(thread, 'a thread is keyed by its opening message')
+      assert.equal(thread.space, '#ops')
+      assert.equal(thread.source_url, `${chatUrl}/channel/ops?msg=mOpsThread1`)
+      assert.match(readFileSync(join(base, thread.path), 'utf8'), /На pg02 тоже\?/,
+        'a reply hidden from the channel history comes from the thread endpoint')
+      const day = manifest.find(entry => entry.id === 'ROOMops0000000001-2026-11-21')
+      assert.ok(day, 'a channel-day is an article')
+      assert.match(readFileSync(join(base, day.path), 'utf8'),
+        /file-upload\/fileOps1\/schema\.png/, 'an upload stays a link to the server')
+      assert.equal(existsSync(join(base, 'raw')), false, 'a chat pull leaves no export cache')
+
+      // An incremental pass reads part of the source: nothing may be tombstoned.
+      await plugin.call('/sources/default/import', { method: 'POST', body: { full: false, locale: 'en' } })
+      const again = await waitForJob(plugin, current => current.state !== 'running')
+      assert.equal(again.state, 'done', JSON.stringify(again.error))
+      assert.equal(again.stats.deprecated, 0)
+
+      const created = plugin.calls.filter(call => call.op === 'create')
+      assert.ok(created.length >= 1, 'one Automation task per source')
+      assert.match(created[created.length - 1].input.prompt, /Source kind: Rocket\.Chat/)
+
+      // The kind is frozen by the data, exactly like a Confluence base URL.
+      const retyped = await plugin.call('/sources/default', { method: 'POST', body: { type: 'confluence' } })
+      assert.equal(retyped.status, 400)
+      assert.equal(retyped.data.error, 'error.kindLocked')
+
+      // A chat import with no channels chosen is refused before the engine runs.
+      await plugin.call('/sources/default', { method: 'POST', body: { spaces: [], spacesAll: false } })
+      const refused = await plugin.call('/sources/default/import', {
+        method: 'POST', body: { full: true, locale: 'en' },
+      })
+      assert.equal(refused.status, 400)
+      assert.equal(refused.data.error, 'error.rcNoChannels')
+    } finally {
+      await plugin.close()
+    }
+  })
+})
+
+test('a chat server with a self-signed certificate needs the TLS switch', async t => {
+  // `before` starts the TLS mock, so the decision is made here, not at load time.
+  if (!chatTlsUrl) {
+    t.skip('openssl is not available, so no test certificate can be made')
+    return
+  }
+  await withHome('rocketchat-tls', async () => {
+    const plugin = await boot()
+    try {
+      // Without the switch the check fails on the certificate, and says so.
+      const refused = await plugin.call('/sources/default/test', {
+        method: 'POST',
+        body: {
+          type: 'rocketchat', source: 'api', baseUrl: chatTlsUrl,
+          userId: 'u_alice', token: TOKEN,
+        },
+      })
+      assert.equal(refused.status, 400)
+      assert.equal(refused.data.error, 'error.connection.http')
+
+      const accepted = await plugin.call('/sources/default/test', {
+        method: 'POST',
+        body: {
+          type: 'rocketchat', source: 'api', baseUrl: chatTlsUrl,
+          userId: 'u_alice', token: TOKEN, insecure: true,
+        },
+      })
+      assert.equal(accepted.status, 200, accepted.text)
+      assert.equal(accepted.data.spaces.length, 3)
+
+      // The switch is saved with the source, so the import follows the same policy.
+      await plugin.call('/sources/default/token', { method: 'POST', body: { token: TOKEN } })
+      const saved = await plugin.call('/sources/default', {
+        method: 'POST',
+        body: {
+          name: 'TLS chat', type: 'rocketchat', source: 'api', baseUrl: chatTlsUrl,
+          userId: 'u_alice', insecure: true,
+          spaces: ['ROOMops0000000001'], spacesAll: false,
+        },
+      })
+      assert.equal(saved.status, 200, saved.text)
+      assert.equal(saved.data.source.insecure, true)
+
+      const started = await plugin.call('/sources/default/import', {
+        method: 'POST', body: { full: true, locale: 'en' },
+      })
+      assert.equal(started.status, 200, started.text)
+      const job = await waitForJob(plugin, current => current.state !== 'running')
+      assert.equal(job.state, 'done', JSON.stringify(job.error))
+      assert.equal(job.stats.added, 5, JSON.stringify(job.stats))
     } finally {
       await plugin.close()
     }

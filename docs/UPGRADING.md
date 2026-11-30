@@ -100,6 +100,46 @@ index is rebuilt, and `kb_status` reports exactly that.
 appended to `~/.dsh/kb/search-misses.jsonl` (one JSON line per search, no article text, rotated at
 1 MB). Set `KB_MISS_LOG=0` to turn that record off.
 
+## From 1.3.0 to 1.4.0
+
+Rocket.Chat becomes a fourth source kind. Nothing about existing data changes: the base format, the
+registry file, the credential keys, the archive markers and the search index layout are the same as in
+1.3.0, and an existing source keeps importing as before.
+
+1. Sync the engine: `npm run check-skill -- --sync`, or unpack the new `skill.zip` into
+   `%USERPROFILE%\.dsh\skills\knowledge-base\`. A 1.4.0 Host starts a chat import with
+   `kb.py fetch --kind rocketchat`; a 1.3.0 engine rejects that kind, so the run stops with an error
+   instead of reading the server.
+2. Install the 1.4.0 bundle and restart the app if the bundle is copied rather than linked; a linked
+   checkout reloads the Host module without a restart.
+3. Create a new source for the chat server and choose its channels. A base that already holds
+   articles keeps its kind, so an existing Confluence, Jira or Obsidian base cannot be repointed at
+   Rocket.Chat — and does not need to be cleared: a second source has its own base, schedule and job.
+## From 1.4.0 to 1.4.1
+
+A server whose TLS certificate has expired or is self-signed can be read with the source's new
+**Ignore TLS certificate errors** switch. Nothing about existing data changes: the base format, the
+registry file, the archive markers and the index layout are the same, and the switch is off for every
+existing source.
+
+1. Sync the engine and install the 1.4.1 bundle as usual. A 1.4.1 Host passes `--insecure` for such
+   a source; the 1.4.0 engine already accepts that flag for every REST kind, so a source keeps
+   working even before the engine is synced.
+2. Turn the switch on only for the server that needs it, and renew its certificate when you can: with
+   the switch on the traffic is still encrypted, but the server's identity is not checked.
+
+## From 1.4.1 to 1.4.2
+
+A Rocket.Chat server that rate-limits its API is now waited out instead of failing the import; a
+selected channel that is no longer visible is named in a warning. Nothing about existing data
+changes: the base format, the registry file, the archive markers and the index layout are the same.
+
+1. Sync the engine: `npm run check-skill -- --sync`, or unpack the new `skill.zip` into
+   `%USERPROFILE%\.dsh\skills\knowledge-base\`. The rate-limit handling lives in the engine, so a
+   1.4.1 engine keeps failing on `429` even with a 1.4.2 Host.
+2. Install the 1.4.2 bundle and restart the app if the bundle is copied rather than linked. Run the
+   import again: already written articles are unchanged, and the run continues from the same place.
+
 ## From an earlier 1.x release
 
 Pull the repository, run `npm test` and `npm run pack`, install the new bundle and restart the app

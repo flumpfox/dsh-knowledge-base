@@ -232,3 +232,14 @@ test('an Obsidian article links to its note or its repository file', () => {
   assert.equal(sourceArticleUrl({ type: 'jira', baseUrl: 'https://jira.example.local' }, 'OPS-1'),
     'https://jira.example.local/browse/OPS-1')
 })
+
+test('a chat article has no derived page URL', () => {
+  // A message id does not name its channel, so there is nothing to build: the
+  // caller reads the address the chat reader stored in the frontmatter.
+  assert.equal(pageUrl('https://chat.example.local', 'mOpsThread1', 'rocketchat'), '')
+  assert.equal(sourceArticleUrl({ type: 'rocketchat', baseUrl: 'https://chat.example.local' },
+    'mOpsThread1'), '')
+  // The Confluence default is not applied to an unknown kind either: a wrong
+  // link is worse than none.
+  assert.equal(pageUrl('https://wiki.example.local', '42', 'mattermost'), '')
+})

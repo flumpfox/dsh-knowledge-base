@@ -7,8 +7,8 @@ Thanks for taking the time. This is a small project with a few rules that keep i
 - Read [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) for the environment, the layout and the test
   commands.
 - For a bug, open an issue with the bug template. Include the DSH version, the source kind and its
-  server (Confluence, Jira or a git address), the authentication mode, `kb_status` output and the
-  steps. Never paste tokens or passwords.
+  server (Confluence, Jira, Rocket.Chat or a git address), the authentication mode, `kb_status`
+  output and the steps. Never paste tokens or passwords.
 - For a larger change, open an issue first so the direction is agreed before the code.
 
 ## Pull requests

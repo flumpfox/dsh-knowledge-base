@@ -4,11 +4,11 @@ Russian translation: [README.ru.md](README.ru.md).
 
 DSH bundle that builds local knowledge bases for the agent: four tools over the corpus produced by
 `kb.py`, plus a Settings → Knowledge base section that configures the source, selects its spaces,
-projects or folders, shows live progress, exports and imports bases, and records each run in the
-Automation tasks page.
+projects, folders or channels, shows live progress, exports and imports bases, and records each
+run in the Automation tasks page.
 Confluence Server / Data Center is supported (REST API or an HTML export), and so are Jira
-Server / Data Center over REST API 2 and a JQL query, and an Obsidian vault as a local folder or a
-git repository.
+Server / Data Center over REST API 2 and a JQL query, an Obsidian vault as a local folder or a git
+repository, and a Rocket.Chat server over REST API v1.
 
 | Half | File | Responsibility |
 |---|---|---|
@@ -29,7 +29,7 @@ All routes live under `/x-knowledge-base` and answer JSON.
 | `POST /default`, `POST /workspaces` | choose the default source; bind a workspace set |
 | `GET /sources/<id>/state`, `POST /sources/<id>` | read the state; save the source settings |
 | `POST /sources/<id>/{delete,clear}` | delete the source; delete its base files only |
-| `POST /sources/<id>/{test,spaces}` | check the source (server, export, folder or repository); list its spaces, projects or folders |
+| `POST /sources/<id>/{test,spaces}` | check the source (server, export, folder or repository); list its spaces, projects, folders or channels |
 | `POST /sources/<id>/{import,cancel}` | start an import; stop it |
 | `GET /sources/<id>/{job,export}`, `GET /sources/<id>/export/job` | import progress; export plan and progress |
 | `POST /sources/<id>/export`, `POST …/export/{cancel,reveal}` | start packing, cancel it, reveal the archive |

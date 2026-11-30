@@ -51,6 +51,33 @@ def run(*args, kb=WORK / "kb", env=None):
                           env={**os.environ, **env} if env else None)
 
 
+def make_self_signed(path: Path):
+    """A self-signed certificate for 127.0.0.1, or None when openssl is unavailable.
+
+    A test certificate is generated at run time instead of being committed: a
+    private key in the repository is exactly what the secret scan is for.
+    """
+    openssl = shutil.which("openssl")
+    if not openssl:
+        # Git for Windows ships openssl outside PATH; CI's Linux images have it in PATH.
+        for candidate in (r"C:\Program Files\Git\usr\bin\openssl.exe",
+                          "/usr/bin/openssl", "/usr/local/bin/openssl"):
+            if Path(candidate).exists():
+                openssl = candidate
+                break
+    if not openssl:
+        return None
+    cert = path / "tls-cert.pem"
+    key = path / "tls-key.pem"
+    result = subprocess.run(
+        [openssl, "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+         "-keyout", str(key), "-out", str(cert), "-days", "1",
+         "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1"],
+        capture_output=True, text=True,
+    )
+    return (cert, key) if result.returncode == 0 and cert.exists() and key.exists() else None
+
+
 def manifest(kb=WORK / "kb"):
     rows = {}
     path = kb / "MANIFEST.jsonl"
@@ -540,6 +567,216 @@ def main():
             jira.wait(timeout=5)
         except subprocess.TimeoutExpired:
             jira.kill()
+
+    print("case 14f: Rocket.Chat source — channels, threads and daily digests")
+    rc = subprocess.Popen(
+        [PY, str(HERE / "mock_rocketchat.py"), "--port", "0"],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, encoding="utf-8",
+    )
+    try:
+        rport = re.search(r"PORT=(\d+)", rc.stdout.readline()).group(1)
+        rurl = f"http://127.0.0.1:{rport}"
+        rc_env = {"ROCKETCHAT_TOKEN": "test-token"}
+        kb_rc = WORK / "kb-rc"
+        r = run("fetch", "--kind", "rocketchat", "--url", rurl, "--user", "u_alice",
+                "--progress", kb=kb_rc, env=rc_env)
+        check("rocketchat fetch exit 0", r.returncode == 0, r.stderr[-600:])
+        check("threads and channel-days become articles", "added      7" in r.stdout,
+              r.stdout + r.stderr[-300:])
+        for stage in ("PHASE listing", "PHASE writing", "PHASE indexing"):
+            check(f"the rocketchat run announces {stage.split()[1]}", stage in r.stderr,
+                  r.stderr[-500:])
+        lines = [ln for ln in r.stderr.splitlines() if ln.startswith("PROGRESS ")]
+        check("the total counts every room message", bool(lines) and lines[0].split(" ")[1].endswith("/13"),
+              str(lines[:3]))
+        check("progress names the channel", {"#ops", "#dba-team"} <= {ln.rsplit(" ", 1)[-1] for ln in lines},
+              str(lines))
+
+        rows = manifest(kb_rc)
+        check("a thread is an article keyed by its opening message",
+              "mOpsThread1" in rows and "mDbaThread" in rows, str(sorted(rows)))
+        check("a channel-day is an article", "ROOMops0000000001-2026-11-30" in rows, str(sorted(rows)))
+        check("a public channel and a private group both import",
+              rows["mOpsThread1"]["space"] == "#ops" and rows["mDbaThread"]["space"] == "#dba-team",
+              str({k: v["space"] for k, v in rows.items()}))
+        check("the article links back to the message",
+              rows["mOpsThread1"]["source_url"] == f"{rurl}/channel/ops?msg=mOpsThread1",
+              rows["mOpsThread1"]["source_url"])
+        check("a private group links under /group",
+              rows["mDbaThread"]["source_url"] == f"{rurl}/group/dba-team?msg=mDbaThread",
+              rows["mDbaThread"]["source_url"])
+        check("the thread date is its last reply",
+              rows["mOpsThread1"]["source_updated"] == "2026-11-20",
+              rows["mOpsThread1"]["source_updated"])
+
+        thread = article(kb_rc, "mOpsThread1").read_text(encoding="utf-8")
+        check("the thread carries every reply, including a hidden one",
+              "Сначала drain лидера" in thread and "На pg02 тоже?" in thread
+              and "Да, по очереди" in thread, thread[:1200])
+        check("the thread names its authors and time",
+              "Alice Ivanova (@alice)" in thread and "2026-11-20 10:05" in thread, thread[:600])
+        check("the thread header says it is a thread",
+              "· thread ·" in thread and f"[Open in Rocket.Chat]({rurl}/channel/ops?msg=mOpsThread1)" in thread,
+              thread[:400])
+
+        day = article(kb_rc, "ROOMops0000000001-2026-11-21").read_text(encoding="utf-8")
+        check("a file upload stays a link to the server",
+              f"[schema.png]({rurl}/file-upload/fileOps1/schema.png)" in day, day[-800:])
+        check("a rich attachment becomes a bullet with its text",
+              "[Ранбук](https://wiki.example/runbook)" in day and "Проверено на pg01" in day, day[-900:])
+        digest20 = article(kb_rc, "ROOMops0000000001-2026-11-20").read_text(encoding="utf-8")
+        check("a thread opening is not copied into the day digest",
+              digest20.count("### ") == 1 and "Сначала drain лидера" not in digest20,
+              digest20[:800])
+        check("the digest links the thread that started that day",
+              "## Threads" in digest20 and "как-ротировать-пароли-patroni-в-двух-цод--mOpsThread1.md" in digest20,
+              digest20[-600:])
+        check("a system message is not text",
+              "bob joined" not in "".join(p.read_text(encoding="utf-8")
+                                          for p in kb_rc.rglob("*.md")), "a join event leaked into the base")
+        check("the article is searchable",
+              "mops-thread1" in (kb_rc / "INDEX.md").read_text(encoding="utf-8").lower()
+              or "ротировать" in (kb_rc / "INDEX.md").read_text(encoding="utf-8").lower(),
+              (kb_rc / "INDEX.md").read_text(encoding="utf-8")[:500])
+
+        def rc_stats():
+            with urllib.request.urlopen(f"{rurl}/__stats") as answer:
+                return json.loads(answer.read().decode("utf-8"))
+
+        check("a hidden reply was read through the thread endpoint", rc_stats()["threads"] >= 1,
+              str(rc_stats()))
+
+        r = run("fetch", "--kind", "rocketchat", "--url", rurl, "--user", "u_alice",
+                kb=kb_rc, env=rc_env)
+        check("a second rocketchat run changes nothing", "unchanged  7" in r.stdout,
+              r.stdout + r.stderr[-300:])
+
+        print("case 14g: Rocket.Chat — channel list, incremental pass, a bad token")
+        r = run("fetch", "--kind", "rocketchat", "--url", rurl, "--user", "u_alice",
+                "--list-spaces", kb=WORK / "kb-rc-list", env=rc_env)
+        check("the channel list is id and name",
+              "ROOMops0000000001\t#ops" in r.stdout and "ROOMdba0000000002\t#dba-team" in r.stdout,
+              r.stdout)
+
+        kb_one = WORK / "kb-rc-one"
+        r = run("fetch", "--kind", "rocketchat", "--url", rurl, "--user", "u_alice",
+                "--spaces", "dba-team", kb=kb_one, env=rc_env)
+        check("--spaces accepts a channel name", r.returncode == 0 and "added      2" in r.stdout,
+              r.stdout + r.stderr[-300:])
+        check("the selection imports only that channel",
+              {row["space"] for row in manifest(kb_one).values()} == {"#dba-team"},
+              str({row["space"] for row in manifest(kb_one).values()}))
+
+        r = run("fetch", "--kind", "rocketchat", "--url", rurl, "--user", "u_alice",
+                "--since", "2026-11-30", kb=kb_rc, env=rc_env)
+        check("an incremental pass exits 0", r.returncode == 0, r.stderr[-500:])
+        check("an incremental pass tombstones nothing",
+              "deprecated 0" in r.stdout and "tombstones: skipped" in r.stderr,
+              r.stdout + r.stderr[-300:])
+        check("an article outside the window stays current",
+              manifest(kb_rc)["mOpsThread1"]["status"] == "current",
+              str(manifest(kb_rc)["mOpsThread1"]["status"]))
+        check("the window still yields its own day",
+              "ROOMops0000000001-2026-11-30" in manifest(kb_rc), str(sorted(manifest(kb_rc))))
+
+        r = run("fetch", "--kind", "rocketchat", "--url", rurl, "--user", "u_alice",
+                "--since", "2030-01-01", kb=kb_rc, env=rc_env)
+        check("an empty incremental window is a success",
+              r.returncode == 0 and "deprecated 0" in r.stdout and "nothing changed" in r.stderr,
+              r.stdout + r.stderr[-300:])
+
+        # A full run that finds nothing must be refused before the writer would
+        # tombstone a whole base it merely saw no page of.
+        r = run("fetch", "--kind", "rocketchat", "--url", rurl, "--user", "u_alice",
+                "--spaces", "ROOMempty000000003", kb=kb_rc, env=rc_env)
+        check("an empty full run is refused with rc-empty",
+              r.returncode == 3 and "rc-empty" in r.stderr, r.stdout + r.stderr[-300:])
+        check("and it leaves every article as it was",
+              all(row["status"] == "current" for row in manifest(kb_rc).values()),
+              str({key: row["status"] for key, row in manifest(kb_rc).items()}))
+
+        r = run("fetch", "--kind", "rocketchat", "--url", rurl, "--user", "u_alice",
+                "--token", "wrong-token", kb=WORK / "kb-rc-denied", env={})
+        check("a rejected token is named", r.returncode == 2 and "401" in r.stderr
+              and "rc-auth" in r.stderr, r.stderr[-400:])
+
+        r = run("fetch", "--kind", "rocketchat", "--url", rurl, "--token", "test-token",
+                kb=WORK / "kb-rc-nouser", env={})
+        check("a user id is required", r.returncode == 2 and "user id" in r.stderr, r.stderr[-300:])
+    finally:
+        rc.terminate()
+        try:
+            rc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            rc.kill()
+
+    print("case 14h: a rejected TLS certificate names --insecure, and the flag accepts it")
+    tls = make_self_signed(WORK)
+    if not tls:
+        print("  SKIP  openssl is not available, so no test certificate can be made")
+    else:
+        tls_mock = subprocess.Popen(
+            [PY, str(HERE / "mock_rocketchat.py"), "--port", "0",
+             "--tls-cert", str(tls[0]), "--tls-key", str(tls[1])],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, encoding="utf-8",
+        )
+        try:
+            tport = re.search(r"PORT=(\d+)", tls_mock.stdout.readline()).group(1)
+            turl = f"https://127.0.0.1:{tport}"
+            r = run("fetch", "--kind", "rocketchat", "--url", turl, "--user", "u_alice",
+                    kb=WORK / "kb-rc-tls", env=rc_env)
+            check("an untrusted certificate is refused, not retried as a network error",
+                  r.returncode == 2 and "--insecure" in r.stderr
+                  and "CERTIFICATE_VERIFY_FAILED" in r.stderr, r.stderr[-500:])
+            kb_tls = WORK / "kb-rc-tls-ok"
+            r = run("fetch", "--kind", "rocketchat", "--url", turl, "--user", "u_alice",
+                    "--insecure", kb=kb_tls, env=rc_env)
+            check("--insecure accepts the certificate and imports",
+                  r.returncode == 0 and "added      7" in r.stdout,
+                  r.stdout + r.stderr[-400:])
+        finally:
+            tls_mock.terminate()
+            try:
+                tls_mock.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                tls_mock.kill()
+
+    print("case 14i: a 429 that names its wait is waited out, not failed")
+    limited = subprocess.Popen(
+        [PY, str(HERE / "mock_rocketchat.py"), "--port", "0", "--rate-limit", "3"],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, encoding="utf-8",
+    )
+    try:
+        lport = re.search(r"PORT=(\d+)", limited.stdout.readline()).group(1)
+        lurl = f"http://127.0.0.1:{lport}"
+        kb_limit = WORK / "kb-rc-limited"
+        r = run("fetch", "--kind", "rocketchat", "--url", lurl, "--user", "u_alice",
+                kb=kb_limit, env=rc_env)
+        check("a rate-limited run still finishes", r.returncode == 0 and "added      7" in r.stdout,
+              r.stdout + r.stderr[-500:])
+        check("the wait the server asked for is obeyed and retried",
+              "rate limited: waiting 1 s" in r.stderr, r.stderr[-600:])
+        check("the total wait is reported", "waited 3 s in total" in r.stderr, r.stderr[-400:])
+        with urllib.request.urlopen(f"{lurl}/__stats") as answer:
+            stats = json.loads(answer.read().decode("utf-8"))
+        check("the mock did rate-limit the run", stats["rate_limited"] == 3, str(stats))
+
+        # A selected channel the account cannot see is named, not silently dropped:
+        # "4 channels" instead of 5 is otherwise unexplainable.
+        kb_part = WORK / "kb-rc-missing"
+        r = run("fetch", "--kind", "rocketchat", "--url", lurl, "--user", "u_alice",
+                "--spaces", "ROOMdba0000000002,ROOMgone0000000000", kb=kb_part, env=rc_env)
+        check("a missing selected channel is named",
+              r.returncode == 0 and "not visible to this account: ROOMgone0000000000" in r.stderr,
+              r.stderr[-500:])
+        check("the visible part of the selection still imports", "added      2" in r.stdout,
+              r.stdout + r.stderr[-300:])
+    finally:
+        limited.terminate()
+        try:
+            limited.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            limited.kill()
 
     print("case 14d: a download cut short skips that file, not the import")
     broken = subprocess.Popen(

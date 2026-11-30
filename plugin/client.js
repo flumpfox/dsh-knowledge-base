@@ -19,13 +19,14 @@ window.__ModuleLoader__.load({
 
     const NS = 'knowledge-base'
     const API = '/x-knowledge-base'
-    const KINDS = ['confluence', 'jira', 'obsidian']
+    const KINDS = ['confluence', 'jira', 'obsidian', 'rocketchat']
     const SOURCES = ['api', 'file', 'folder', 'git']
     /** How each kind can arrive: Obsidian has no server and Confluence has no repo. */
     const TYPE_SOURCES = {
       confluence: ['api', 'file'],
       jira: [],
       obsidian: ['folder', 'git'],
+      rocketchat: [],
     }
     const AUTH_MODES = ['bearer', 'basic']
     // The stages the engine announces; a bar that reached its total while the
@@ -215,7 +216,9 @@ window.__ModuleLoader__.load({
           }),
           h('span', { className: 'ckb-key', title: space.key }, space.key),
           h('span', { className: 'ckb-name' }, space.name || space.key),
-          space.pages ? h('span', { className: 'ckb-count' }, t('spaces.pages', { count: space.pages })) : null)))
+          space.messages
+            ? h('span', { className: 'ckb-count' }, t('spaces.messages', { count: space.messages }))
+            : space.pages ? h('span', { className: 'ckb-count' }, t('spaces.pages', { count: space.pages })) : null)))
     })
 
     // ---------------------------------------------------------------------
@@ -249,6 +252,12 @@ window.__ModuleLoader__.load({
       const [gitRef, setGitRef] = React.useState('')
       const [gitSubdir, setGitSubdir] = React.useState('')
       const [jql, setJql] = React.useState('')
+      // A source server with an expired or self-signed certificate: an explicit
+      // choice, shown with its warning, not a silent fallback.
+      const [insecure, setInsecure] = React.useState(false)
+      // Rocket.Chat signs in with a personal access token and the id of the user
+      // it belongs to; the id is stored with the source, the token is a secret.
+      const [userId, setUserId] = React.useState('')
       const [token, setToken] = React.useState('')
       const [user, setUser] = React.useState('')
       const [password, setPassword] = React.useState('')
@@ -293,7 +302,7 @@ window.__ModuleLoader__.load({
         filter: React.useId(), incremental: React.useId(), full: React.useId(),
         source: React.useId(), title: React.useId(), auth: React.useId(),
         user: React.useId(), password: React.useId(), name: React.useId(),
-        kind: React.useId(), jql: React.useId(),
+        kind: React.useId(), jql: React.useId(), userId: React.useId(),
         pick: React.useId(), importPath: React.useId(),
         exportTitle: React.useId(), exportDir: React.useId(), exportName: React.useId(),
         createTitle: React.useId(), createName: React.useId(), createId: React.useId(),
@@ -321,6 +330,8 @@ window.__ModuleLoader__.load({
         setGitRef(data.gitRef || '')
         setGitSubdir(data.gitSubdir || '')
         setJql(data.jql || '')
+        setInsecure(Boolean(data.insecure))
+        setUserId(data.userId || '')
         setUser(data.basicUser || '')
         setPassword('')
         setToken('')
@@ -504,7 +515,7 @@ window.__ModuleLoader__.load({
       const payload = () => ({
         name,
         type,
-        source: type === 'jira' ? 'api' : source,
+        source: type === 'jira' || type === 'rocketchat' ? 'api' : source,
         auth,
         baseUrl,
         filePath,
@@ -513,6 +524,8 @@ window.__ModuleLoader__.load({
         gitRef,
         gitSubdir,
         jql,
+        userId,
+        insecure,
         spaces: selected,
         spacesAll,
         // The save route reads `schedule`; the flat names stay for older Hosts
@@ -587,7 +600,8 @@ window.__ModuleLoader__.load({
 
       const checkSource = () => run('check', async () => {
         const obsidian = type === 'obsidian'
-        const remote = type === 'jira' || (type === 'confluence' && source === 'api')
+        const rocketchat = type === 'rocketchat'
+        const remote = type === 'jira' || rocketchat || (type === 'confluence' && source === 'api')
         setCheckResult(null)
         try {
           // Only what the user typed travels. A stored secret is not in the form,
@@ -599,7 +613,7 @@ window.__ModuleLoader__.load({
               : { source: 'folder', type, vaultPath }
           } else {
             body = remote
-              ? { source: 'api', type, auth, baseUrl, jql }
+              ? { source: 'api', type, auth, baseUrl, jql, insecure }
               : { source, type, filePath }
           }
           if (obsidian && source === 'git') {
@@ -613,6 +627,8 @@ window.__ModuleLoader__.load({
             if (token.trim()) body.token = token.trim()
             if (user.trim()) body.user = user.trim()
             if (password) body.password = password
+            // The user id is not a secret; it is the other half of the token pair.
+            if (rocketchat) body.userId = userId.trim()
           }
           const data = await call(`${sourcePath}/test`, { method: 'POST', body: JSON.stringify(body) })
           setSpaces(data.spaces || [])
@@ -629,15 +645,19 @@ window.__ModuleLoader__.load({
                 : (spacesCount
                   ? t('test.vaultOk', { notes: data.notes || 0, spaces: spacesCount })
                   : t('test.vaultOkNoSpaces', { notes: data.notes || 0 })))
-              : remote
+              : rocketchat
                 ? (data.identity?.username
-                  ? t('test.connectionOkAs', { user: data.identity.username, count: spacesCount })
-                  : t('test.connectionOk', { count: spacesCount }))
-                : (spacesCount
-                  ? t('test.fileOk', {
-                    pages: data.pages, spaces: spacesCount, size: formatBytes(data.bytes, t) || '—',
-                  })
-                  : t('test.fileOkNoSpaces', { pages: data.pages, size: formatBytes(data.bytes, t) || '—' })),
+                  ? t('test.rcOkAs', { user: data.identity.username, count: spacesCount })
+                  : t('test.rcOk', { count: spacesCount }))
+                : remote
+                  ? (data.identity?.username
+                    ? t('test.connectionOkAs', { user: data.identity.username, count: spacesCount })
+                    : t('test.connectionOk', { count: spacesCount }))
+                  : (spacesCount
+                    ? t('test.fileOk', {
+                      pages: data.pages, spaces: spacesCount, size: formatBytes(data.bytes, t) || '—',
+                    })
+                    : t('test.fileOkNoSpaces', { pages: data.pages, size: formatBytes(data.bytes, t) || '—' })),
           })
         } catch (error) {
           // The answer belongs under the button that asked the question.
@@ -967,16 +987,21 @@ window.__ModuleLoader__.load({
         count: state.articleCount ?? 0,
       })
       const selectedTotal = new Set(selected).size
-      // A Jira source is always a server source; an Obsidian source is a folder
-      // or a repository, and both are local in the sense that they have no
-      // server identity to sign in to.
+      // A Jira or Rocket.Chat source is always a server source; an Obsidian source
+      // is a folder or a repository, and both are local in the sense that they
+      // have no server identity to sign in to.
       const obsidian = type === 'obsidian'
+      const rocketchat = type === 'rocketchat'
       const folder = obsidian && source === 'folder'
       const git = obsidian && source === 'git'
-      const remote = type === 'jira' || (type === 'confluence' && source === 'api')
+      const remote = type === 'jira' || rocketchat || (type === 'confluence' && source === 'api')
       const kindLocked = Boolean(state.kindLocked)
       const locationLocked = obsidian && Boolean(state.locationLocked)
       const savedCredential = auth === 'bearer' ? Boolean(state.tokenConfigured) : Boolean(state.basicConfigured)
+      // A Rocket.Chat token is useless without the user id it was issued for, and
+      // that id is saved with the source rather than with the secret.
+      const rcUser = userId.trim()
+      const rcUserSaved = Boolean(rcUser)
       // Jira needs a scope of its own: a project selection or a query.
       const scoped = type === 'jira'
         ? (spacesAll || selectedTotal > 0 || Boolean(jql.trim()))
@@ -987,25 +1012,30 @@ window.__ModuleLoader__.load({
             : Boolean(filePath.trim())
       const typedCredential = auth === 'bearer'
         ? Boolean(token.trim()) : Boolean(user.trim() && password)
-      const canCheck = remote ? (locationReady && (savedCredential || typedCredential)) : locationReady
+      const canCheck = remote
+        ? (locationReady && (savedCredential || typedCredential) && (!rocketchat || rcUserSaved))
+        : locationReady
       // Why the check button is disabled, said where the button is.
       const cannotCheckBy = canCheck ? ''
         : remote
           ? (!baseUrl.trim() ? 'error.url.empty'
-            : (auth === 'bearer' ? 'error.tokenMissing' : 'error.basicMissing'))
+            : (rocketchat && !rcUserSaved) ? 'error.rcUserMissing'
+              : (auth === 'bearer' ? 'error.tokenMissing' : 'error.basicMissing'))
           : folder ? 'error.vaultPathMissing'
             : git ? 'error.gitUrlEmpty'
               : 'error.filePathMissing'
       const canImport = running ? false : (remote
-        ? Boolean(baseUrl.trim()) && savedCredential && scoped
+        ? Boolean(baseUrl.trim()) && savedCredential && scoped && (!rocketchat || rcUserSaved)
         : folder ? Boolean(vaultPath.trim()) && scoped
           : git ? Boolean(gitUrl.trim())
             : Boolean(filePath.trim()) && scoped)
       const blockedBy = canImport || running ? ''
         : remote
           ? (!baseUrl.trim() ? 'error.url.empty'
-            : !savedCredential ? (auth === 'bearer' ? 'error.tokenMissing' : 'error.basicMissing')
-              : type === 'jira' ? 'error.noScope' : 'error.noSpaces')
+            : (rocketchat && !rcUserSaved) ? 'error.rcUserMissing'
+              : !savedCredential ? (auth === 'bearer' ? 'error.tokenMissing' : 'error.basicMissing')
+                : type === 'jira' ? 'error.noScope'
+                  : rocketchat ? 'error.rcNoChannels' : 'error.noSpaces')
           : folder ? 'error.vaultPathMissing'
             : git ? 'error.gitUrlEmpty'
               : !filePath.trim() ? 'error.filePathMissing' : 'error.noSpaces'
@@ -1136,6 +1166,12 @@ window.__ModuleLoader__.load({
                       // A vault with no subfolders is imported whole; a fresh
                       // Obsidian source starts that way until folders are picked.
                       setSpacesAll(true)
+                    } else if (value === 'rocketchat') {
+                      // Rocket.Chat has one transport and one way in: a personal
+                      // access token. Channels are a choice, never "whatever".
+                      setSource('api')
+                      setAuth('bearer')
+                      setSpacesAll(false)
                     } else setSource('api')
                     setSpaces([])
                     setSelected([])
@@ -1147,9 +1183,10 @@ window.__ModuleLoader__.load({
             h('p', { className: 'ckb-hint' },
               (kindLocked ? `${t('type.locked')} ` : '')
               + t(type === 'jira' ? 'type.jiraHint'
-                : type === 'obsidian' ? 'type.obsidianHint' : 'type.confluenceHint'))),
+                : type === 'obsidian' ? 'type.obsidianHint'
+                  : type === 'rocketchat' ? 'type.rocketchatHint' : 'type.confluenceHint'))),
 
-          type === 'jira' ? null : h('fieldset', { className: 'ckb-block', style: { border: 0, padding: 0, margin: 0 } },
+          type === 'jira' || type === 'rocketchat' ? null : h('fieldset', { className: 'ckb-block', style: { border: 0, padding: 0, margin: 0 } },
             h('legend', { className: 'ckb-title', style: { padding: 0 } }, t('source.legend')),
             h('div', { className: 'ckb-choices' },
               (TYPE_SOURCES[type] || SOURCES).map(value => h('label', { key: value, className: 'ckb-choice', htmlFor: `${ids.source}-${value}` },
@@ -1332,11 +1369,12 @@ window.__ModuleLoader__.load({
                 label: t('field.baseUrl'),
                 hint: state.urlLocked
                   ? (state.imported ? t('field.baseUrlImported') : t('field.baseUrlLocked'))
-                  : t('field.baseUrlHint'),
+                  : t(rocketchat ? 'field.rcBaseUrlHint' : 'field.baseUrlHint'),
               },
               h('input', {
                 id: ids.baseUrl, className: 'ckb-input', type: 'url', inputMode: 'url',
-                value: baseUrl, placeholder: t('field.baseUrlPlaceholder'),
+                value: baseUrl,
+                placeholder: t(rocketchat ? 'field.rcBaseUrlPlaceholder' : 'field.baseUrlPlaceholder'),
                 autoComplete: 'off', spellCheck: false, disabled: running,
                 readOnly: Boolean(state.urlLocked),
                 'aria-describedby': `${ids.baseUrl}-hint`,
@@ -1348,23 +1386,41 @@ window.__ModuleLoader__.load({
                   setCheckResult(null)
                 },
               })),
-              h('fieldset', { key: 'auth', className: 'ckb-field', style: { border: 0, margin: 0 } },
-                h('legend', { className: 'ckb-label', style: { padding: 0 } }, t('auth.legend')),
-                h('div', { className: 'ckb-choices' },
-                  AUTH_MODES.map(mode => h('label', { key: mode, className: 'ckb-choice', htmlFor: `${ids.auth}-${mode}` },
+              h('div', { key: 'insecure', className: 'ckb-field' },
+                h('label', { className: 'ckb-choice' },
+                  h('input', {
+                    type: 'checkbox', checked: insecure, disabled: running,
+                    onChange: event => {
+                      setInsecure(event.target.checked)
+                      setCheckResult(null)
+                    },
+                  }),
+                  t('field.insecure')),
+                h('p', { className: 'ckb-hint' + (insecure ? ' ckb-danger' : '') },
+                  t(insecure ? 'field.insecureOn' : 'field.insecureHint'))),
+              rocketchat
+                ? [
+                  h(Field, {
+                    key: 'rcUser',
+                    id: ids.userId,
+                    label: t('field.rcUser'),
+                    hint: t('field.rcUserHint'),
+                  },
+                  h('div', { className: 'ckb-row' },
                     h('input', {
-                      id: `${ids.auth}-${mode}`, type: 'radio', name: ids.auth, value: mode,
-                      checked: auth === mode, disabled: running || Boolean(busy),
-                      onChange: () => {
-                        setAuth(mode)
+                      id: ids.userId, className: 'ckb-input ckb-grow', type: 'text',
+                      value: userId, autoComplete: 'off', spellCheck: false,
+                      placeholder: t('field.rcUserPlaceholder'),
+                      disabled: running, 'aria-describedby': `${ids.userId}-hint`,
+                      onChange: event => {
+                        setUserId(event.target.value)
                         setCheckResult(null)
                       },
-                    }),
-                    t(`auth.${mode}`)))),
-                h('p', { className: 'ckb-hint' }, t(auth === 'bearer' ? 'auth.bearerHint' : 'auth.basicHint'))),
-
-              auth === 'bearer'
-                ? h(Field, { key: 'token', id: ids.token, label: t('field.token'), hint: t('field.tokenHint') },
+                    }))),
+                  h(Field, {
+                    key: 'rcToken', id: ids.token, label: t('field.token'),
+                    hint: t('field.rcTokenHint'),
+                  },
                   h('div', { className: 'ckb-row' },
                     h('input', {
                       id: ids.token, className: 'ckb-input ckb-grow', type: 'password',
@@ -1385,41 +1441,82 @@ window.__ModuleLoader__.load({
                       type: 'button', className: 'ckb-btn', 'data-kind': 'quiet', onClick: deleteCredential,
                       disabled: running || busy === 'credential' || !state.tokenConfigured || state.credentialsAvailable === false,
                     }, t('field.tokenDelete'))),
-                  state.credentialsAvailable === false ? t('error.credentials') : null)
-                : h(Field, { key: 'basic', id: ids.user, label: t('field.user'), hint: t('field.passwordHint') },
-                  h('div', { className: 'ckb-row' },
-                    h('input', {
-                      id: ids.user, className: 'ckb-input ckb-grow', type: 'text',
-                      value: user, autoComplete: 'username', spellCheck: false,
-                      placeholder: state.basicUser || t('field.userPlaceholder'),
-                      disabled: running || busy === 'credential' || state.credentialsAvailable === false,
-                      'aria-describedby': `${ids.user}-hint`,
-                      onChange: event => {
-                        setUser(event.target.value)
-                        setCheckResult(null)
-                      },
-                    }),
-                    h('input', {
-                      id: ids.password, className: 'ckb-input ckb-grow', type: 'password',
-                      value: password, autoComplete: 'current-password',
-                      placeholder: state.basicConfigured ? t('field.passwordStored') : t('field.password'),
-                      disabled: running || busy === 'credential' || state.credentialsAvailable === false,
-                      'aria-label': t('field.password'),
-                      onChange: event => {
-                        setPassword(event.target.value)
-                        setCheckResult(null)
-                      },
-                    }),
-                    h('button', {
-                      type: 'button', className: 'ckb-btn', onClick: saveCredential,
-                      disabled: running || busy === 'credential' || !user.trim() || !password
-                        || state.credentialsAvailable === false,
-                    }, t('action.saveCredentials')),
-                    h('button', {
-                      type: 'button', className: 'ckb-btn', 'data-kind': 'quiet', onClick: deleteCredential,
-                      disabled: running || busy === 'credential' || !state.basicConfigured || state.credentialsAvailable === false,
-                    }, t('action.deleteCredentials'))),
                   state.credentialsAvailable === false ? t('error.credentials') : null),
+                ]
+                : [
+                  h('fieldset', { key: 'auth', className: 'ckb-field', style: { border: 0, margin: 0 } },
+                    h('legend', { className: 'ckb-label', style: { padding: 0 } }, t('auth.legend')),
+                    h('div', { className: 'ckb-choices' },
+                      AUTH_MODES.map(mode => h('label', { key: mode, className: 'ckb-choice', htmlFor: `${ids.auth}-${mode}` },
+                        h('input', {
+                          id: `${ids.auth}-${mode}`, type: 'radio', name: ids.auth, value: mode,
+                          checked: auth === mode, disabled: running || Boolean(busy),
+                          onChange: () => {
+                            setAuth(mode)
+                            setCheckResult(null)
+                          },
+                        }),
+                        t(`auth.${mode}`)))),
+                    h('p', { className: 'ckb-hint' }, t(auth === 'bearer' ? 'auth.bearerHint' : 'auth.basicHint'))),
+
+                  auth === 'bearer'
+                    ? h(Field, { key: 'token', id: ids.token, label: t('field.token'), hint: t('field.tokenHint') },
+                      h('div', { className: 'ckb-row' },
+                        h('input', {
+                          id: ids.token, className: 'ckb-input ckb-grow', type: 'password',
+                          value: token, autoComplete: 'off',
+                          placeholder: state.tokenConfigured ? t('field.tokenStored') : t('field.tokenEmpty'),
+                          disabled: running || busy === 'credential' || state.credentialsAvailable === false,
+                          'aria-describedby': `${ids.token}-hint`,
+                          onChange: event => {
+                            setToken(event.target.value)
+                            setCheckResult(null)
+                          },
+                        }),
+                        h('button', {
+                          type: 'button', className: 'ckb-btn', onClick: saveCredential,
+                          disabled: running || busy === 'credential' || !token.trim() || state.credentialsAvailable === false,
+                        }, t('field.tokenSave')),
+                        h('button', {
+                          type: 'button', className: 'ckb-btn', 'data-kind': 'quiet', onClick: deleteCredential,
+                          disabled: running || busy === 'credential' || !state.tokenConfigured || state.credentialsAvailable === false,
+                        }, t('field.tokenDelete'))),
+                      state.credentialsAvailable === false ? t('error.credentials') : null)
+                    : h(Field, { key: 'basic', id: ids.user, label: t('field.user'), hint: t('field.passwordHint') },
+                      h('div', { className: 'ckb-row' },
+                        h('input', {
+                          id: ids.user, className: 'ckb-input ckb-grow', type: 'text',
+                          value: user, autoComplete: 'username', spellCheck: false,
+                          placeholder: state.basicUser || t('field.userPlaceholder'),
+                          disabled: running || busy === 'credential' || state.credentialsAvailable === false,
+                          'aria-describedby': `${ids.user}-hint`,
+                          onChange: event => {
+                            setUser(event.target.value)
+                            setCheckResult(null)
+                          },
+                        }),
+                        h('input', {
+                          id: ids.password, className: 'ckb-input ckb-grow', type: 'password',
+                          value: password, autoComplete: 'current-password',
+                          placeholder: state.basicConfigured ? t('field.passwordStored') : t('field.password'),
+                          disabled: running || busy === 'credential' || state.credentialsAvailable === false,
+                          'aria-label': t('field.password'),
+                          onChange: event => {
+                            setPassword(event.target.value)
+                            setCheckResult(null)
+                          },
+                        }),
+                        h('button', {
+                          type: 'button', className: 'ckb-btn', onClick: saveCredential,
+                          disabled: running || busy === 'credential' || !user.trim() || !password
+                            || state.credentialsAvailable === false,
+                        }, t('action.saveCredentials')),
+                        h('button', {
+                          type: 'button', className: 'ckb-btn', 'data-kind': 'quiet', onClick: deleteCredential,
+                          disabled: running || busy === 'credential' || !state.basicConfigured || state.credentialsAvailable === false,
+                        }, t('action.deleteCredentials'))),
+                      state.credentialsAvailable === false ? t('error.credentials') : null),
+                ],
               type === 'jira'
                 ? h(Field, { key: 'jql', id: ids.jql, label: t('field.jql'), hint: t('field.jqlHint') },
                   h('input', {
@@ -1479,7 +1576,8 @@ window.__ModuleLoader__.load({
           : h('div', { className: 'ckb-block' },
             h('div', { className: 'ckb-inline' },
               h('h3', { className: 'ckb-title' }, t(type === 'jira' ? 'spaces.titleJira'
-                : folder ? 'spaces.titleVault' : 'spaces.title')),
+                : rocketchat ? 'spaces.titleChannels'
+                  : folder ? 'spaces.titleVault' : 'spaces.title')),
               h('span', { className: 'ckb-count' }, spaces.length
                 ? t('spaces.selected', { selected: selectedTotal, total: spaces.length })
                 : t('spaces.selectedOnly', { selected: selectedTotal }))),
@@ -1488,10 +1586,13 @@ window.__ModuleLoader__.load({
                 type: 'checkbox', checked: spacesAll, disabled: running,
                 onChange: event => setSpacesAll(event.target.checked),
               }),
-              t(type === 'jira' ? 'spaces.allJira' : folder ? 'spaces.allVault' : 'spaces.all')),
+              t(type === 'jira' ? 'spaces.allJira'
+                : rocketchat ? 'spaces.allChannels'
+                  : folder ? 'spaces.allVault' : 'spaces.all')),
             spacesAll
               ? h('p', { className: 'ckb-hint' }, t(type === 'jira' ? 'spaces.allHintJira'
-                : folder ? 'spaces.allHintVault' : 'spaces.allHint'))
+                : rocketchat ? 'spaces.allHintChannels'
+                  : folder ? 'spaces.allHintVault' : 'spaces.allHint'))
               : null,
             !remote && spaces.length === 0
               ? h('p', { className: 'ckb-hint' }, t(folder ? 'spaces.vaultNoFolders' : 'spaces.fileAllHint'))
@@ -1516,7 +1617,8 @@ window.__ModuleLoader__.load({
               }, t('spaces.clear'))),
 
             spaces.length === 0
-              ? (!remote ? null : h('p', { className: 'ckb-hint' }, t(type === 'jira' ? 'spaces.emptyJira' : 'spaces.emptyBoth')))
+              ? (!remote ? null : h('p', { className: 'ckb-hint' }, t(type === 'jira' ? 'spaces.emptyJira'
+                : rocketchat ? 'spaces.emptyChannels' : 'spaces.emptyBoth')))
               : filtered.length === 0
                 ? h('p', { className: 'ckb-hint' }, t('spaces.filteredEmpty'))
                 : h(SpaceList, {
@@ -1535,7 +1637,9 @@ window.__ModuleLoader__.load({
           h('p', { className: 'ckb-hint' }, t('schedule.hint')),
           obsidian
             ? h('p', { className: 'ckb-hint' }, t('schedule.vaultHint'))
-            : (!remote ? h('p', { className: 'ckb-hint' }, t('schedule.fileHint')) : null),
+            : rocketchat
+              ? h('p', { className: 'ckb-hint' }, t('schedule.chatHint'))
+              : (!remote ? h('p', { className: 'ckb-hint' }, t('schedule.fileHint')) : null),
           h('div', { className: 'ckb-row' },
             h('label', { className: 'ckb-choice', htmlFor: ids.incremental },
               t(obsidian ? 'schedule.everyDays' : 'schedule.incremental')),

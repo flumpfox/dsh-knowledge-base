@@ -14,7 +14,7 @@ import { dirname, join, resolve } from 'node:path'
 import { test } from 'node:test'
 import { DatabaseSync } from 'node:sqlite'
 import { fileURLToPath } from 'node:url'
-import { indexLayout, renderStatus } from '../index.js'
+import { hitSourceUrl, indexLayout, renderStatus } from '../index.js'
 import { engineSearch, logSearchMiss, missLogPath, readSearchMisses, searchMissStats } from '../server.js'
 import { findPython } from '../../tools/lib/python.mjs'
 
@@ -137,5 +137,24 @@ test('the miss log rotates instead of growing, and a missing home is not fatal',
     assert.equal(logSearchMiss({ query: 'three' }, join(home, 'absent')), false)
   } finally {
     rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('a chat hit links its message from the frontmatter, never a wiki page', () => {
+  const root = mkdtempSync(join(tmpdir(), 'kb-hit-'))
+  try {
+    mkdirSync(join(root, 'ops'), { recursive: true })
+    writeFileSync(join(root, 'ops', 'thread--m1.md'),
+      '---\nid: m1\ntitle: Thread\nspace: "#ops"\n'
+      + 'source_url: "https://chat.example.local/channel/ops?msg=m1"\n'
+      + 'source_updated: 2026-01-15\nstatus: current\n---\n\nbody\n', 'utf8')
+    const base = { id: 'chat', name: 'Chat', type: 'rocketchat', root, baseUrl: 'https://chat.example.local' }
+    assert.equal(hitSourceUrl(base, { id: 'm1', path: 'ops/thread--m1.md' }),
+      'https://chat.example.local/channel/ops?msg=m1')
+    // Without its file a chat hit has nothing to derive, and an empty value is
+    // better than an invented wiki address.
+    assert.equal(hitSourceUrl(base, { id: 'm1', path: 'ops/gone.md' }), '')
+  } finally {
+    rmSync(root, { recursive: true, force: true })
   }
 })

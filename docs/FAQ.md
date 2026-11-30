@@ -61,6 +61,24 @@ the vault-relative path is the id, a top-level folder is the space, a frontmatte
 `![[image.png]]` is copied into `attachments/`. `.obsidian`, `.trash` and `.git` are ignored. A link to
 a note that is not part of the run is left as written; it is not silently turned into text.
 
+## Can I import Rocket.Chat channels?
+
+Yes, since 1.4.0. A Rocket.Chat source is the server address, the id of the account that owns a
+personal access token, and the token itself. It reads every public channel and every private group
+that account belongs to; `--spaces` (or the channel picker on the settings page) narrows the run to
+room ids or channel names, with or without `#`.
+
+A thread becomes one article — the opening message is the id, its first line the title, and every
+reply joins the body. The messages that started no thread become a digest per channel and UTC day,
+id `<roomId>-<YYYY-MM-DD>`, with the threads started that day linked from it. Message text keeps its
+markdown, system messages are dropped, and an incremental pass (`--since`) never tombstones.
+
+Three limits are worth knowing. A chat import downloads no files: uploaded files and rich
+attachments stay links to the server, so a chat base holds no files and an offline reader cannot
+open them. A channel-day is a UTC day, not a local one, so a message near midnight can land in the
+neighbouring digest. And one channel is read into memory before its threads and days are written, so
+a channel of hundreds of thousands of messages needs memory proportional to it.
+
 ## The import is running, the bar reached 100%, and it does not finish. Is it hung?
 
 No. A run has two expensive halves — listing the pages and writing the articles. The counter shows
@@ -114,3 +132,19 @@ works, but literally: a mistyped word is not corrected. Rebuild the base with
 `kb.py --kb ~/.dsh/kb/<id> index`, or simply start an import — every import ends with a rebuild. It
 takes seconds on a small base and a few minutes on a large one, and the articles themselves are never
 touched. Until then the base answers strictly, so nothing is broken.
+
+## The server's certificate has expired — can I still import?
+
+Yes, if you accept the risk. Open the source and tick **Ignore TLS certificate errors**: the
+"Check connection" button and the import then accept the certificate, and the page warns while the
+box is on. From the CLI the same choice is `kb.py fetch … --insecure`. The traffic stays encrypted,
+but the server's identity is no longer verified, so this is for an internal host you trust — renew
+or reissue the certificate and turn the switch back off.
+
+## The import stopped with HTTP 429 "too many requests" — what now?
+
+The articles already written stay. Since 1.4.2 the reader waits out the delay the server names and
+retries, then keeps a wider spacing, so a big first import is slow but completes; the waits appear in
+the job log as `rate limited: waiting N s`. If the server still refuses, run the import again, import
+fewer channels at a time, or start with an incremental pass — it asks only for what was posted since
+the last success.

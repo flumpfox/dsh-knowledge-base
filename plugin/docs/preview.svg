@@ -20,6 +20,10 @@
   <text x="104" y="438" fill="#e2e8f0" font-family="Segoe UI, Arial, sans-serif" font-size="20" font-weight="600">Obsidian</text>
   <text x="104" y="460" fill="#38bdf8" font-family="Segoe UI, Arial, sans-serif" font-size="14">now · folder or git</text>
 
+  <rect x="80" y="486" width="230" height="64" rx="10" fill="#111c33" stroke="#38bdf8" stroke-width="2"/>
+  <text x="104" y="514" fill="#e2e8f0" font-family="Segoe UI, Arial, sans-serif" font-size="20" font-weight="600">Rocket.Chat</text>
+  <text x="104" y="536" fill="#38bdf8" font-family="Segoe UI, Arial, sans-serif" font-size="14">now · REST v1 · threads</text>
+
   <!-- arrow sources -> engine -->
   <line x1="310" y1="344" x2="392" y2="344" stroke="#334155" stroke-width="3"/>
   <polygon points="392,336 410,344 392,352" fill="#334155"/>
@@ -59,5 +63,5 @@
   <text x="724" y="500" fill="#e2e8f0" font-family="Segoe UI, Arial, sans-serif" font-size="17" font-weight="600">every fact carries provenance</text>
   <text x="724" y="524" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="14">last-modified date · status · review flags</text>
 
-  <text x="80" y="590" fill="#64748b" font-family="Segoe UI, Arial, sans-serif" font-size="15">MIT · DSH ≥ 0.2.2-rc.1 · Confluence Server 8.5.22 tested · Jira and Obsidian supported</text>
+  <text x="80" y="590" fill="#64748b" font-family="Segoe UI, Arial, sans-serif" font-size="15">MIT · DSH ≥ 0.2.2-rc.1 · Confluence 8.5.22, Jira 9.12.33 and Rocket.Chat 8.9 tested · Obsidian supported</text>
 </svg>

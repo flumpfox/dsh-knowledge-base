@@ -1,12 +1,14 @@
 # dsh-knowledge-base
 
-Local knowledge bases for the DSH agent, built from external sources. **Confluence Server / Data
-Center** is supported today — over its REST API or from an HTML export zip — and so is **Jira
-Server / Data Center**, over REST API 2 and a JQL query, and an **Obsidian vault**: a local folder
-or a git repository, with frontmatter, `[[wikilinks]]` and attachments.
+Local knowledge bases for the DSH agent, built from external sources. Four kinds of source are
+supported: **Confluence Server / Data Center** — over its REST API or from an HTML export zip —
+**Jira Server / Data Center** over REST API 2 and a JQL query, an **Obsidian vault** — a local folder
+or a git repository, with frontmatter, `[[wikilinks]]` and attachments — and a **Rocket.Chat** server
+over REST API v1, where a thread becomes an article and the messages that started no thread become a
+digest per channel and day.
 
 ![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)
-![Version](https://img.shields.io/badge/version-1.3.0-blue.svg)
+![Version](https://img.shields.io/badge/version-1.4.2-blue.svg)
 ![DSH](https://img.shields.io/badge/DSH-0.2.2--rc.x-orange.svg)
 ![CI](https://github.com/flumpfox/dsh-knowledge-base/actions/workflows/ci.yml/badge.svg)
 
@@ -21,9 +23,14 @@ Russian version: [README.ru.md](README.ru.md).
 - **Default source and workspace sets.** One source is the default; a workspace may bind an
   ordered set of sources instead.
 - **Several ways in.** A Confluence Server / Data Center URL with a personal access token or a user
-  and password, an HTML export zip on disk, a Jira query, an Obsidian folder or a git repository.
-  A server that ignores the token is reported as answering anonymously instead of showing an empty
-  space list.
+  and password, an HTML export zip on disk, a Jira query, an Obsidian folder or a git repository, or a
+  Rocket.Chat server with a personal access token and the id of the account that owns it. A
+  Confluence Server that ignores the token is reported as answering anonymously instead of showing an
+  empty space list.
+- **A TLS switch per source.** A server whose certificate has expired or is self-signed can
+  still be read: its source has an “Ignore TLS certificate errors” switch, and the connection check
+  and the import follow the same choice. The traffic stays encrypted, but the server's identity is
+  not verified — renewing the certificate is better.
 - **Jira issues as articles.** A Jira source reads one JQL query — a few projects, a saved filter's
   conditions, or anything the account may see. An issue becomes an article: key, type, status,
   assignee, labels, description, comments, attachments and links to the issues it mentions. The
@@ -34,6 +41,11 @@ Russian version: [README.ru.md](README.ru.md).
   copied into `attachments/`. A vault can be a local folder or a git repository: the plugin keeps a
   shallow mirror and re-reads it on every import, with an optional token or login and password for a
   private repository.
+- **A chat server as articles.** Rocket.Chat is read over REST API v1: every public channel and every
+  private group the account belongs to. A thread becomes one article — the opening message gives the
+  title, every reply joins the body — and the messages that started no thread become a digest per
+  channel and day, with the threads started that day linked from it. Messages keep their markdown,
+  uploaded files and rich attachments stay links to the server, and system messages are dropped.
 - **Agent tools with provenance.** `kb_search`, `kb_read`, `kb_review` and `kb_status` return the
   article's last-modified date, status and review flags with every result, so an old fact is
   flagged instead of trusted.
@@ -42,8 +54,9 @@ Russian version: [README.ru.md](README.ru.md).
   term is dropped. Strict hits stay first, and the result says which term was corrected. On the
   project's test bases this moved the target article into the first six hits for 88–97 % of queries
   with one mistyped character, against 5 % before.
-- **Scheduled imports.** Incremental and full passes; an Obsidian vault is always re-read whole. The
-  Host imports on its own timer while the DSH app is running.
+- **Scheduled imports.** Incremental and full passes; an Obsidian vault is always re-read whole, and a
+  chat source reads what was posted since the last successful import. The Host imports on its own
+  timer while the DSH app is running.
 - **Live progress and Stop.** The engine prints page progress; the page shows pages done, the
   current space, elapsed time and a bar, and Stop ends the run as `cancelled`.
 - **Portable bases.** Export a base to a `.zip` with a chosen folder and name, then import it on
@@ -63,10 +76,14 @@ Russian version: [README.ru.md](README.ru.md).
 - Confluence Server `8.5.22` was tested; Data Center is expected to work but was not verified on a
   live instance; Confluence Cloud is not supported.
 - Jira Server / Data Center REST API 2 with a personal access token or a user and password; the
-  fetcher is covered against a mock of that API and has not been run against a live Jira yet.
+  fetcher is covered against a mock of that API and has imported a self-hosted 9.12.33 instance
+  (33 238 issues).
 - Obsidian needs no extra software for a local folder. A git repository needs `git` on `PATH`;
   a token or a login and password are passed to git through the environment, never the command
   line. HTTP(S) and SSH remotes work; plain HTTP sends those credentials unencrypted.
+- Rocket.Chat REST API v1 with a personal access token and the id of the account that owns it; the
+  reader is covered against a mock of that API and has imported a self-hosted 8.9 workspace: five
+  channels, 2 799 articles.
   Details: [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md).
 
 ## Install from a release
@@ -103,19 +120,26 @@ with `set_bundle`; the linked code reloads without a restart, client changes nee
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — components and data flow.
 - [docs/DECISIONS.md](docs/DECISIONS.md) — why the design is what it is.
 - [docs/FAQ.md](docs/FAQ.md) — the questions that come up in practice.
-- [docs/UPGRADING.md](docs/UPGRADING.md) — moving an installation to 1.3.0.
+- [docs/UPGRADING.md](docs/UPGRADING.md) — moving an installation to 1.4.0.
 - [CHANGELOG.md](CHANGELOG.md) — what changed per release.
 
 ## Scope and limitations
 
 - One base per source; search is lexical (FTS5 prefix matching, plus a relax stage that corrects a
   mistyped term or drops one), not semantic.
-- Nothing reaches the source live: a page, issue or note changed after the last import is invisible
-  until the next import, and `kb_status` reports a stale index instead of repairing it.
-- For Confluence and Jira an incremental pass reads only what changed; it never marks the rest gone.
-  A full pass, or an import whose query no longer matches an article, moves that article to
-  `deprecated`. An Obsidian source has no incremental pass: every run reads the whole vault.
-- Attachments are files on disk, not indexed text.
+- Nothing reaches the source live: a page, issue, note or message changed after the last import is
+  invisible until the next import, and `kb_status` reports a stale index instead of repairing it.
+- For Confluence, Jira and Rocket.Chat an incremental pass reads only what changed; it never marks
+  the rest gone. A full pass, or an import whose query no longer matches an article, moves that
+  article to `deprecated`. An Obsidian source has no incremental pass: every run reads the whole
+  vault.
+- A chat source has no `raw/` cache: pages go straight into the base. A full run over a narrowed
+  channel selection tombstones the articles of the channels no longer selected.
+- Attachments are files on disk, not indexed text. A chat import copies nothing: uploaded files and
+  rich attachments stay links to the server. A channel-day is a UTC day, and one channel is read into
+  memory before its threads and days are written, so a very large channel needs memory proportional
+  to it. A server that rate-limits the API is read at its pace: the run waits out the delay a
+  `429` names, so a large first import can take minutes rather than fail.
 - An Obsidian import reads notes and embedded files; `.obsidian`, `.trash`, `.git` and dot-entries
   are not articles. A git source keeps a shallow mirror in `raw/git` inside the base, so a full
   history is not downloaded; the mirror is refreshed on every run, so a run without network access
@@ -124,9 +148,12 @@ with `set_bundle`; the linked code reloads without a restart, client changes nee
   hand-maintained frontmatter is not carried over.
 - A Jira issue is one article: its fields, description and comments as they read at import time. An
   issue whose description is empty still lands, because its key, status and comments are knowledge.
+- A chat thread is one article and a channel-day is one: the messages as they read at import time,
+  with the day's threads linked, not copied.
 - An exported base is not encrypted: it holds article text and attachments, no credentials.
 - The in-app browser is an isolated session and does not receive the plugin's credentials; use the
-  default browser for the original page, issue or note (Settings → General → “Open chat links in”).
+  default browser for the original page, issue, note or message (Settings → General → “Open chat
+  links in”).
 - Confluence Cloud is out of scope: its API and authorization differ from Server / Data Center.
 
 ## License

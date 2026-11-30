@@ -215,3 +215,23 @@ a failed write is swallowed so a search never fails over telemetry. The point is
 gaps measurable without sending queries anywhere: the file can be read with `jq` or `Get-Content`, and
 `kb_status` shows how many lines are waiting. Logging every relaxed answer instead would have buried
 the signal: a narrow but correct query relaxes all the time, a miss and a recovered typo do not.
+
+### A chat becomes threads plus daily digests
+
+A chat room has no pages, so the reader needs a rule that keeps a discussion together and still bounds
+one article. A thread is one article, keyed by its opening message `_id`: the question and every reply
+stay in one place, which is how a chat answer is actually read, and the id survives edits and a
+rename of the room. Everything that started no thread goes into one digest per channel and UTC day,
+id `<roomId>-<YYYY-MM-DD>`: a day file bounds the size of one article and lets an incremental pass
+rewrite exactly the days it touched, while the day's threads are linked rather than copied. Both ids
+come from data Rocket.Chat never rewrites, so a re-import diffs cleanly instead of renaming files.
+
+Uploaded files and rich attachments stay links to the server. Chat files are large and are referred
+to, not read: copying a video into the base would double its size for a link that still works, and
+the point of a chat article is the conversation.
+
+The trade-offs are real. A channel is read into memory before its threads and days are written, so a
+very large channel needs memory proportional to it. Days are UTC, so from the reader's point of view
+a message near midnight can land in the neighbouring digest. And a full run narrowed to fewer
+channels tombstones the articles of the channels no longer selected, exactly as a narrowed Jira
+project set does, so deselecting a room is a decision about the base, not only about this run.

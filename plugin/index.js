@@ -174,8 +174,28 @@ function toHit(base, row) {
     snippet: String(row.snippet || '').replace(/\s+/g, ' ').trim(),
     path: String(row.path || ''),
     root: base.root,
-    sourceUrl: sourceArticleUrl(base, row.id),
+    sourceUrl: hitSourceUrl(base, row),
   }
+}
+
+/**
+ * The original address of one search hit.
+ *
+ * The article's own frontmatter is authoritative: every reader writes the right
+ * `source_url` (a Confluence page, a Jira issue, a note, a chat message), and the
+ * derived index has no such column. A chat message id alone cannot be turned into
+ * a channel URL, so a chat hit without its file must not fall back to a wiki
+ * address — an invented link is worse than none.
+ */
+export function hitSourceUrl(base, row) {
+  try {
+    const raw = readFileSync(join(base.root, String(row.path || '')), 'utf8')
+    const match = /\nsource_url:\s*"?([^"\n]+)"?/.exec(raw)
+    if (match && match[1].trim()) return match[1].trim()
+  } catch {
+    /* a missing or unreadable article falls back to the derived address */
+  }
+  return sourceArticleUrl(base, row.id)
 }
 
 /**

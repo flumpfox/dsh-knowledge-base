@@ -3,6 +3,108 @@
 Public releases start here. Earlier 2.x iterations were private pre-public builds and are not part
 of this history (their notes live in the private repository).
 
+## 1.4.2 — 2026-11-30
+
+### Fixed
+
+- **A rate-limited Rocket.Chat no longer fails the import.** A `429` from the API used to end the
+  run with `rc-http` after three quick retries, even though the server had named its own wait ("you
+  must wait 56 seconds"). The reader now waits exactly the delay a `429` asks for, reads it from the
+  body or `Retry-After`, retries the request (up to five waits for one request), and afterwards keeps
+  a spacing of that delay divided by eight, so a long channel is read at the server's pace. The waits
+  are printed as `rate limited: waiting N s` and summed up at the end; a persistent refusal names the
+  account's rate limit and suggests fewer channels or an incremental pass. Requests are also spaced
+  0.2 s apart by default.
+- **A selected channel the account cannot see is named.** A saved room id that is no longer visible
+  (a channel left, a room deleted) used to disappear silently, which turned "five channels selected"
+  into "channels: 4" with no explanation. The run now prints which ids or names were not visible and
+  imports the rest.
+- **`429` handling in the shared HTTP layer.** The engine no longer retries a `429` with 1 s and 2 s
+  sleeps behind the caller's back; it reports the status and the `Retry-After` header, and each
+  reader decides. Confluence and Jira keep their retry behaviour.
+
+- **A chat hit links to its message, not to a wiki page.** `kb_search` built the `source=` address of
+  every hit from the article id and the base URL, which for Rocket.Chat produced a Confluence
+  `viewpage.action?pageId=…` link. A hit now takes the `source_url` its article carries in
+  frontmatter — the same value `kb_read` prints — and a chat article without one yields no link
+  instead of an invented address.
+
+### Tests
+
+- A mock that answers the first history requests with `429` (wait 1 s, `Retry-After`), proving the
+  import waits, retries and finishes with all seven articles; a selection with one invisible channel,
+  proving the warning names it and the visible part imports.
+
+## 1.4.1 — 2026-11-30
+
+### Added
+
+- **A per-source TLS switch.** A server whose certificate had expired or was self-signed made every
+  REST source unusable: the check failed with a generic "cannot reach", and the import died with it.
+  A server source now has an **Ignore TLS certificate errors** checkbox; the connection check and the
+  import follow the same choice, and the page warns while it is on. The flag is saved with the source
+  and travels in an exported base, so a restored base keeps working against the same server.
+- **`--insecure` now names itself.** A rejected certificate used to surface as "cannot reach …
+  CERTIFICATE_VERIFY_FAILED" after three retries; the engine reports it as a rejected TLS
+  certificate, says that `--insecure` accepts it, and does not retry. It covers Confluence, Jira and
+  Rocket.Chat alike.
+
+### Changed
+
+- A source from an earlier release reads as verification on: the field is absent, and absent means
+  off.
+
+### Tests
+
+- A self-signed certificate generated at run time (openssl) proves both directions: without the
+  switch the check is refused, with it the channel list and an import work — in the engine suite and
+  through the Host routes.
+
+## 1.4.0 — 2026-11-30
+
+### Added
+
+- **Rocket.Chat as a fourth source kind.** `kb.py fetch --kind rocketchat --url URL --user <user id>
+  --token <personal access token>` reads a Rocket.Chat server over REST API v1: every public channel
+  (`/api/v1/channels.list`) and every private group the account is a member of
+  (`/api/v1/groups.list`). The token pair travels in `X-Auth-Token` and `X-User-Id`; the token may
+  also come from `ROCKETCHAT_TOKEN` and the user id from `ROCKETCHAT_USER_ID`, and there is no
+  basic-auth mode. `--spaces` takes room ids or channel names, with or without `#` (ids are
+  case-sensitive, names are not), and `--list-spaces` prints `<room id>\t#<name>` and exits.
+- **A thread is an article, and so is a channel-day.** A thread keeps its opening message `_id` as
+  the id, the first line of that message as the title, and the opening message plus every reply as
+  the body; replies hidden from the channel history are read through
+  `/api/v1/chat.getThreadMessages`, and a thread whose opening message fell outside an incremental
+  window is recovered with `/api/v1/chat.getMessage`. The messages that started no thread become one
+  digest per channel and UTC day, id `<roomId>-<YYYY-MM-DD>`, title `<channel> <date>`, with the
+  threads started that day linked under a `Threads` section. Space is `#<channel>`, `source_url` is
+  `<server>/channel/<name>?msg=<message id>` (`/group/<name>` for a private group), and `source_updated` is the last reply for a thread and
+  the day for a digest. Messages keep their markdown and each one is a
+  `### <time> · <author> (@username)` block; system messages are skipped, and uploaded files and
+  rich attachments become links to the server — nothing is downloaded.
+- **An incremental chat pass.** `--since YYYY-MM-DD` becomes the history `oldest` bound
+  (`<date>T00:00:00.000Z`, inclusive): a partial run never tombstones and an empty incremental
+  window succeeds with zeros, while an empty full run is refused as `rc-empty`, and a full run over
+  a narrowed channel selection tombstones the articles of the channels no longer selected. The
+  engine's codes are `rc-auth` (401/403), `rc-http` and `rc-empty`, and no `raw/` cache is kept —
+  pages go straight into the base.
+- **The settings page gained the kind.** Rocket.Chat has one transport and one auth mode: a base
+  URL, a user id (public registry data, not a secret) and a personal access token in the DSH
+  credential store with Save and Delete buttons. "Check connection" calls `/api/v1/me` and lists the
+  channels with their message counts, reporting a rejected token pair as a refusal rather than zero
+  channels. The channel picker is the space picker — filter, select all filtered, clear selection,
+  "All visible channels, including new ones" — and the selection is saved as room ids. Both import
+  modes exist for a chat source: the incremental one sends `--since` = the date of the last
+  successful import. The localized errors are `error.rcMissing`, `error.rcUserMissing`,
+  `error.rcNoChannels`, `error.rcAuth`, `error.rcHttp` and `error.rcEmpty`; the Automation task
+  record names the kind "Rocket.Chat", and a portable archive carries the type, base URL, user id and
+  selected channels.
+- **Tests.** A mock Rocket.Chat server (`engine/tests/mock_rocketchat.py`) with a public channel, a
+  private group, a hidden thread reply, a file upload and a system message; engine cases for threads
+  and digests, `--list-spaces`, `--spaces` by name, an incremental and an empty incremental window, a
+  narrowed selection, a rejected token and a missing user id; plugin route and registry cases for the
+  kind, the user id, the channel list, the import job and the frozen kind.
+
 ## 1.3.0 — 2026-11-29
 
 ### Added

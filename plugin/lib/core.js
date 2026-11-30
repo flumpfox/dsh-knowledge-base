@@ -277,10 +277,13 @@ function gitBlobUrl(base, ref, relPath) {
  *
  * Confluence and Jira keep a server URL; an Obsidian folder article lives in a
  * file, and a repository article has a blob address on the host when the host's
- * layout is known (GitHub, GitLab, Bitbucket, Gitea/Codeberg).
+ * layout is known (GitHub, GitLab, Bitbucket, Gitea/Codeberg). A chat article has
+ * no derivable address — the message id does not name its channel — so the
+ * caller reads the `source_url` the chat reader stored in the frontmatter.
  */
 export function sourceArticleUrl(source, id) {
   const type = source?.type || 'confluence'
+  if (type === 'rocketchat') return ''
   if (type !== 'obsidian') return pageUrl(source?.baseUrl, id, type)
   const rel = String(id || '').replace(/\\/g, '/').replace(/^\/+/, '')
   if (!rel) return ''
@@ -356,12 +359,14 @@ export function articlePath(root, rel) {
  * stable address at its source: a Confluence page has
  * `viewpage.action?pageId=`, a Jira issue has `/browse/<KEY>`. Printing it lets
  * the model link the original so the reader can open it in a browser. A file
- * source has no base URL and yields an empty string.
+ * source has no base URL and yields an empty string; a chat message has no
+ * address derivable from its id, and the caller uses the article's frontmatter.
  */
 export function pageUrl(baseUrl, id, type = 'confluence') {
   const base = String(baseUrl || '').trim().replace(/\/+$/, '')
   const page = String(id || '').trim()
   if (!base || !page) return ''
   if (type === 'jira') return `${base}/browse/${encodeURIComponent(page)}`
+  if (type !== 'confluence') return ''
   return `${base}/pages/viewpage.action?pageId=${encodeURIComponent(page)}`
 }

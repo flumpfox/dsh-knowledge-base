@@ -71,7 +71,7 @@ except Exception:
 # constants
 # --------------------------------------------------------------------------
 
-VERSION = "1.3.0"
+VERSION = "1.4.2"
 
 VOID = {
     "area", "base", "br", "col", "embed", "hr", "img", "input", "link",
@@ -3335,7 +3335,8 @@ def _auth_headers(token: str, user: str, password: str) -> dict:
     return headers
 
 
-def _http(url: str, headers: dict, insecure: bool = False, retries: int = 3) -> bytes:
+def _http(url: str, headers: dict, insecure: bool = False, retries: int = 3,
+          retry_429: bool = True) -> bytes:
     ctx = ssl._create_unverified_context() if insecure else ssl.create_default_context()
     last: Exception | None = None
     for attempt in range(retries):
@@ -3349,7 +3350,9 @@ def _http(url: str, headers: dict, insecure: bool = False, retries: int = 3) -> 
                 body = exc.read()[:300].decode("utf-8", "replace")
             except Exception:
                 pass
-            if exc.code in (429, 500, 502, 503, 504) and attempt < retries - 1:
+            transient = exc.code in (500, 502, 503, 504) \
+                or (exc.code == 429 and retry_429)
+            if transient and attempt < retries - 1:
                 time.sleep(2 ** attempt)
                 last = exc
                 continue
@@ -3359,8 +3362,28 @@ def _http(url: str, headers: dict, insecure: bool = False, retries: int = 3) -> 
                     "'Authorization: Bearer', not a cookie) and that it has not expired") from None
             if exc.code == 403:
                 raise ConfluenceError(f"403 Forbidden for {url}: the token's user cannot see this") from None
+            if exc.code == 429:
+                # The server says how long to wait; a run that understands that
+                # number waits it instead of counting the request as a failure.
+                after = ""
+                try:
+                    header = exc.headers.get("Retry-After") if exc.headers else None
+                except Exception:
+                    header = None
+                if header:
+                    after = f" (Retry-After: {header})"
+                raise ConfluenceError(f"HTTP 429 for {url}: {body}{after}") from None
             raise ConfluenceError(f"HTTP {exc.code} for {url}: {body}") from None
         except urllib.error.URLError as exc:
+            reason = exc.reason
+            # A rejected certificate arrives wrapped in URLError, and retrying
+            # cannot fix it: name the cause and the flag instead of "cannot reach".
+            if isinstance(reason, ssl.SSLCertVerificationError) \
+                    or "CERTIFICATE_VERIFY_FAILED" in str(reason):
+                raise ConfluenceError(
+                    f"TLS certificate rejected for {url}: {reason}. "
+                    f"Pass --insecure to accept an expired or self-signed certificate "
+                    f"(traffic stays encrypted, the server is not verified)") from None
             if attempt < retries - 1:
                 time.sleep(2 ** attempt)
                 last = exc
@@ -3369,7 +3392,8 @@ def _http(url: str, headers: dict, insecure: bool = False, retries: int = 3) -> 
         except ssl.SSLCertVerificationError as exc:
             raise ConfluenceError(
                 f"TLS certificate rejected for {url}: {exc}. "
-                f"Pass --insecure for a self-signed server") from None
+                f"Pass --insecure to accept an expired or self-signed certificate "
+                f"(traffic stays encrypted, the server is not verified)") from None
         except (http.client.HTTPException, TimeoutError, ConnectionError, OSError) as exc:
             # A body cut short, a reset connection or a timeout. An antivirus or a
             # proxy that truncates a download is the usual cause, and the file that
@@ -4052,12 +4076,626 @@ def _drop_spool(spool: Path) -> None:
         pass
 
 
+# --------------------------------------------------------------------------
+# Rocket.Chat (REST API v1): threads as articles, everything else by day
+# --------------------------------------------------------------------------
+
+class RocketChatError(RuntimeError):
+    """A Rocket.Chat failure with a stable code the settings page can localize."""
+
+    def __init__(self, code: str, detail: str = "") -> None:
+        super().__init__(detail or code)
+        self.code = code
+        self.detail = detail
+
+
+def rc_headers(user_id: str, token: str) -> dict:
+    """Rocket.Chat personal access token: the token and the user it belongs to.
+
+    The pair travels in headers; a token alone is enough for the REST API but
+    the server needs both to know whose permissions the request carries.
+    """
+    return {
+        "Accept": "application/json",
+        "User-Agent": f"dsh-knowledge-base/{VERSION}",
+        "X-Auth-Token": token,
+        "X-User-Id": user_id,
+    }
+
+
+class RocketChatLimiter:
+    """Pacing for one Rocket.Chat run.
+
+    Rocket.Chat limits the REST API per endpoint: a burst of history pages earns a
+    `429` that names how many seconds to wait. The run waits exactly that long and
+    then keeps a spacing of the wait divided by eight, which matches the usual
+    "ten requests per window" shape, so a long channel does not trip the same
+    limit on every page.
+    """
+
+    BASE_DELAY = 0.2
+    MAX_DELAY = 15.0
+    MAX_WAITS = 5              # consecutive rate-limit waits for one request
+    MAX_WAIT_SECONDS = 300.0
+
+    def __init__(self) -> None:
+        self.delay = self.BASE_DELAY
+        self.next_at = 0.0
+        self.waits = 0
+        self.waited = 0.0
+
+    def reset(self) -> None:
+        self.delay = self.BASE_DELAY
+        self.next_at = 0.0
+        self.waits = 0
+        self.waited = 0.0
+
+    def before(self) -> None:
+        now = time.monotonic()
+        if self.next_at > now:
+            time.sleep(self.next_at - now)
+        self.next_at = time.monotonic() + self.delay
+
+    def penalize(self, seconds: float) -> None:
+        wait = max(1.0, min(float(seconds), self.MAX_WAIT_SECONDS))
+        self.waits += 1
+        self.waited += wait
+        self.delay = max(self.delay, min(wait / 8.0, self.MAX_DELAY))
+        # `before()` sleeps this off: one place decides when a request may go out.
+        self.next_at = max(self.next_at, time.monotonic() + wait)
+
+
+RC_LIMITER = RocketChatLimiter()
+
+RC_WAIT_HINT = re.compile(r"wait\s+(\d+(?:\.\d+)?)\s+second", re.I)
+RC_RETRY_AFTER = re.compile(r"Retry-After:\s*(\d+)", re.I)
+
+
+def rc_wait_seconds(detail: str, default: float = 5.0) -> float:
+    """How long a 429 asks this run to wait, read from its body or its header."""
+    for pattern in (RC_WAIT_HINT, RC_RETRY_AFTER):
+        match = pattern.search(detail or "")
+        if match:
+            try:
+                return max(1.0, min(float(match.group(1)), RocketChatLimiter.MAX_WAIT_SECONDS))
+            except ValueError:
+                pass
+    return default
+
+
+def rc_get(base: str, path: str, headers: dict, params: dict | None,
+           insecure: bool) -> dict:
+    """One JSON request: waits out a rate limit, then localizes a refusal."""
+    url = base + path
+    if params:
+        url += "?" + urllib.parse.urlencode(params)
+    waits = 0
+    while True:
+        RC_LIMITER.before()
+        try:
+            raw = _http(url, headers, insecure, retries=2, retry_429=False)
+        except ConfluenceError as exc:
+            text = str(exc)
+            if "HTTP 429" in text:
+                if waits < RocketChatLimiter.MAX_WAITS:
+                    waits += 1
+                    wait = rc_wait_seconds(text)
+                    print(f"rate limited: waiting {wait:.0f} s before retrying",
+                          file=sys.stderr, flush=True)
+                    RC_LIMITER.penalize(wait)
+                    continue
+                raise RocketChatError(
+                    "rc-http",
+                    "Rocket.Chat keeps rate-limiting this account; wait a minute and "
+                    f"run the import again, or import fewer channels at a time ({text})") from None
+            # ConfluenceError carries the status in its message; the engine's own
+            # `error:` code is what the settings page localizes.
+            if re.search(r"\b(401|403)\b", text):
+                raise RocketChatError(
+                    "rc-auth",
+                    "Rocket.Chat refused the credentials: check the user id and that the "
+                    f"personal access token is still valid ({text})") from None
+            raise RocketChatError("rc-http", text) from None
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except ValueError:
+            raise RocketChatError("rc-http", f"expected JSON from {url}, got {raw[:120]!r}") from None
+        if isinstance(data, dict) and data.get("success") is False:
+            detail = str(data.get("message") or data.get("error") or "")[:300]
+            code = "rc-auth" if "unauthor" in detail.lower() else "rc-http"
+            raise RocketChatError(code, detail or f"Rocket.Chat answered {url} without success")
+        return data if isinstance(data, dict) else {}
+
+
+def rc_identity(base: str, headers: dict, insecure: bool) -> dict:
+    data = rc_get(base, "/api/v1/me", headers, None, insecure)
+    return {"username": str(data.get("username") or ""),
+            "name": str(data.get("name") or "")}
+
+
+def rc_channels(base: str, headers: dict, insecure: bool) -> list[dict]:
+    """Public channels and the private groups this account is a member of.
+
+    A user may read any public channel the server exposes, while a private group
+    appears only for its members — that is exactly the set an import can read.
+    """
+    found: dict[str, dict] = {}
+    for endpoint, kind in (("channels.list", "channel"), ("groups.list", "private")):
+        offset = 0
+        while True:
+            data = rc_get(base, f"/api/v1/{endpoint}", headers,
+                          {"count": 100, "offset": offset}, insecure)
+            rows = data.get(endpoint.split(".")[0]) or []
+            fresh = 0
+            for row in rows:
+                rid = str(row.get("_id") or "")
+                if not rid or rid in found:
+                    continue
+                name = str(row.get("name") or rid)
+                found[rid] = {
+                    "key": rid,
+                    "name": "#" + name,
+                    "type": kind,
+                    "messages": int(row.get("msgs") or 0),
+                    "updated": str(row.get("_updatedAt") or row.get("ts") or "")[:10],
+                }
+                fresh += 1
+            # A server may cap `count` below what was asked for, so a short page
+            # is not the end of the listing: only an empty one is.
+            if not rows or not fresh or offset > 100000:
+                break
+            offset += len(rows)
+    return list(found.values())
+
+
+def rc_history(base: str, headers: dict, channel: dict, oldest: str,
+               insecure: bool):
+    """Messages of one channel, newest first, following Rocket.Chat paging.
+
+    A public channel and a private group have separate endpoints; the channel
+    record says which one this is. `--since` becomes the `oldest` bound, so an
+    incremental pass does not read years of history to find one new day.
+    """
+    endpoint = "groups.history" if channel.get("type") == "private" else "channels.history"
+    offset = 0
+    seen: set[str] = set()
+    while True:
+        params = {"roomId": channel["key"], "count": 100, "offset": offset,
+                  "showThreadMessages": "true"}
+        if oldest:
+            params["oldest"] = oldest
+        data = rc_get(base, f"/api/v1/{endpoint}", headers, params, insecure)
+        batch = data.get("messages") or []
+        fresh = []
+        for row in batch:
+            mid = str(row.get("_id") or "")
+            if mid and mid in seen:
+                continue
+            if mid:
+                seen.add(mid)
+            fresh.append(row)
+        for row in fresh:
+            yield row
+        if not batch or not fresh or offset > 200000:
+            return
+        offset += len(batch)
+
+
+def rc_thread_messages(base: str, headers: dict, root_id: str,
+                       insecure: bool) -> list[dict]:
+    """Every reply of one thread, oldest first.
+
+    History is supposed to carry thread replies, but a reply posted with
+    "also send to channel" off may be hidden from it; the thread endpoint is the
+    only complete view, so it is used whenever the reply count says something is
+    missing.
+    """
+    offset = 0
+    seen: set[str] = set()
+    out: list[dict] = []
+    while True:
+        data = rc_get(base, "/api/v1/chat.getThreadMessages", headers,
+                      {"tmid": root_id, "count": 100, "offset": offset}, insecure)
+        batch = data.get("messages") or []
+        fresh = 0
+        for row in batch:
+            mid = str(row.get("_id") or "")
+            if mid and mid in seen:
+                continue
+            if mid:
+                seen.add(mid)
+            out.append(row)
+            fresh += 1
+        if not batch or not fresh or offset > 200000:
+            break
+        offset += len(batch)
+    return out
+
+
+def rc_message(base: str, headers: dict, msg_id: str, insecure: bool) -> dict | None:
+    """One message by id, or None when the server no longer holds it."""
+    try:
+        data = rc_get(base, "/api/v1/chat.getMessage", headers, {"msgId": msg_id}, insecure)
+    except RocketChatError:
+        return None
+    message = data.get("message")
+    return message if isinstance(message, dict) else None
+
+
+def rc_day(message: dict) -> str:
+    return str(message.get("ts") or "")[:10]
+
+
+def rc_keep(message: dict) -> bool:
+    """Normal chat, not the join/leave/archive noise a room also stores.
+
+    Only messages without a system type become text: `uj`/`ul`/`au`/`ru` and the
+    room-event types carry no content, and a pinned-message notice repeats the
+    message it points at.
+    """
+    return not str(message.get("t") or "").strip()
+
+
+def rc_author(message: dict) -> tuple[str, str]:
+    user = message.get("u") or {}
+    name = str(user.get("name") or user.get("username") or "unknown").strip()
+    username = str(user.get("username") or "").strip()
+    return name, username
+
+
+def rc_file_url(base: str, item: dict) -> str:
+    raw = str(item.get("url") or "")
+    if not raw and item.get("_id") and item.get("name"):
+        raw = f"/file-upload/{item['_id']}/{item['name']}"
+    if not raw:
+        return ""
+    if raw.startswith("http://") or raw.startswith("https://"):
+        return _quote_url(raw)
+    return _quote_url(base + ("" if raw.startswith("/") else "/") + raw)
+
+
+def rc_message_md(base: str, message: dict) -> str:
+    """One message as a markdown block: time, author, text and its files.
+
+    Uploaded files stay where the server keeps them and are linked, not copied:
+    a chat export is a conversation, and a 40 MB video in it would double the
+    base for a link that still works.
+    """
+    when = str(message.get("ts") or "")[:16].replace("T", " ")
+    name, username = rc_author(message)
+    who = name if not username or username.casefold() == name.casefold() else f"{name} (@{username})"
+    parts = [f"### {when} · {who}"]
+    text = str(message.get("msg") or "").strip()
+    if text:
+        parts.append(text)
+    for item in message.get("attachments") or []:
+        if not isinstance(item, dict):
+            continue
+        title = str(item.get("title") or "").strip()
+        link = str(item.get("title_link") or "").strip()
+        body = str(item.get("text") or "").strip()
+        if title and link:
+            parts.append(f"- [{title}]({link})")
+        elif title:
+            parts.append(f"- {title}")
+        elif link:
+            parts.append(f"- {link}")
+        if body:
+            parts.append("> " + body.replace("\n", "\n> "))
+    files = [message["file"]] if isinstance(message.get("file"), dict) else []
+    files.extend(item for item in (message.get("files") or []) if isinstance(item, dict))
+    for item in files:
+        name = str(item.get("name") or item.get("title") or "file")
+        url = rc_file_url(base, item)
+        parts.append(f"- [{name}]({url})" if url else f"- {name}")
+    return "\n\n".join(parts) if len(parts) > 1 else ""
+
+
+def rc_message_url(base: str, channel: dict, msg_id: str = "") -> str:
+    # Rocket.Chat keeps a private group at /group/<name> and a public channel at
+    # /channel/<name>; a link to the wrong one opens nothing.
+    kind = "group" if channel.get("type") == "private" else "channel"
+    name = urllib.parse.quote(str(channel.get("name") or "").lstrip("#"), safe="")
+    url = f"{base}/{kind}/{name}"
+    if msg_id:
+        url += "?msg=" + urllib.parse.quote(str(msg_id), safe="")
+    return url
+
+
+def rc_thread_title(root: dict, channel: dict) -> str:
+    """The first line of the opening message, stripped of markup.
+
+    A thread is found by its question, not by its id: the title is what the
+    search result and the index row show.
+    """
+    text = str(root.get("msg") or "").strip()
+    text = re.sub(r"^[#>*_`~\s]+", "", text)
+    text = re.sub(r"[*_`#>[\]()|]+", "", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    if not text:
+        text = f"{str(channel.get('name') or 'channel').lstrip('#')} thread {rc_day(root)}"
+    return text[:90].rstrip() or f"thread {rc_day(root)}"
+
+
+def rc_thread_page(base: str, channel: dict, root: dict, replies: list[dict]) -> dict | None:
+    replies = sorted(replies, key=lambda row: str(row.get("ts") or ""))
+    blocks = [chunk for chunk in (rc_message_md(base, msg) for msg in [root, *replies]) if chunk]
+    if not blocks:
+        return None
+    last = replies[-1] if replies else root
+    title = rc_thread_title(root, channel)
+    pid = str(root.get("_id") or "")
+    first = str(root.get("ts") or "")[:16].replace("T", " ")
+    final = str(last.get("ts") or "")[:16].replace("T", " ")
+    span = f"{first} → {final}" if final and final != first else first
+    count = len(blocks)
+    noun = "message" if count == 1 else "messages"
+    header = "\n".join([
+        f"> **{channel['name']}** · thread · {span} · {count} {noun}",
+        f"> [Open in Rocket.Chat]({rc_message_url(base, channel, pid)})",
+    ])
+    return {
+        "id": pid,
+        "space": channel["name"],
+        "title": title,
+        "label": channel["name"],
+        "rel": page_rel(channel["name"], title, pid),
+        "url": rc_message_url(base, channel, pid),
+        "source_updated": rc_day(last),
+        "body": "\n\n".join([header, *blocks]),
+    }
+
+
+def rc_digest_page(base: str, channel: dict, day: str, messages: list[dict],
+                   threads: list[dict]) -> dict | None:
+    """One channel-day as an article: the messages that started no thread.
+
+    Threads live in their own articles; here they are links, so a day is a
+    readable timeline instead of a copy of every discussion it contains.
+    """
+    messages = sorted(messages, key=lambda row: str(row.get("ts") or ""))
+    blocks = [chunk for chunk in (rc_message_md(base, msg) for msg in messages) if chunk]
+    if not blocks:
+        return None
+    name = str(channel.get("name") or "").lstrip("#")
+    title = f"{name} {day}"
+    pid = f"{channel['key']}-{day}"
+    rel = page_rel(channel["name"], title, pid)
+    url = rc_message_url(base, channel, str(messages[-1].get("_id") or ""))
+    count = len(blocks)
+    noun = "message" if count == 1 else "messages"
+    header = "\n".join([
+        f"> **{channel['name']}** · {day} · {count} {noun}",
+        f"> [Open in Rocket.Chat]({url})",
+    ])
+    parts = [header, *blocks]
+    if threads:
+        rows = [f"- [{thread['title']}]({_relative_link(thread['rel'], rel)})" for thread in threads]
+        parts.append("## Threads\n\n" + "\n".join(rows))
+    return {
+        "id": pid,
+        "space": channel["name"],
+        "title": title,
+        "label": channel["name"],
+        "rel": rel,
+        "url": url,
+        "source_updated": day,
+        "body": "\n\n".join(parts),
+    }
+
+
+def _rc_rate_report() -> None:
+    """One line about the waits a run paid to the server's rate limiter."""
+    if RC_LIMITER.waits:
+        print(f"rate limited: waited {RC_LIMITER.waited:.0f} s in total "
+              f"({RC_LIMITER.waits} time(s))", file=sys.stderr)
+
+
+def cmd_fetch_rocketchat(args) -> int:
+    """Import Rocket.Chat channels: one article per thread and per channel-day."""
+    base = (args.url or "").rstrip("/")
+    if not base:
+        print("error: --url is required (e.g. https://chat.example.local)", file=sys.stderr)
+        return 2
+    token = args.token or os.environ.get("ROCKETCHAT_TOKEN", "")
+    user_id = args.user or os.environ.get("ROCKETCHAT_USER_ID", "")
+    if not token or not user_id:
+        print("error: pass --user (the Rocket.Chat user id) and --token (a personal access\n"
+              "       token), or set ROCKETCHAT_USER_ID / ROCKETCHAT_TOKEN", file=sys.stderr)
+        return 2
+    headers = rc_headers(user_id, token)
+    RC_LIMITER.reset()
+    install_cancel_handler(getattr(args, "cancel_file", "") or None)
+    phase("listing")
+    if cancelled():
+        clear_cancel_file()
+        print("cancelled before contacting the server", file=sys.stderr)
+        _empty_report()
+        return 3
+
+    try:
+        identity = rc_identity(base, headers, args.insecure)
+        channels = rc_channels(base, headers, args.insecure)
+    except RocketChatError as exc:
+        print(f"error: {exc.code}: {exc.detail}", file=sys.stderr)
+        _rc_rate_report()
+        return 2
+    if not channels:
+        print("error: rc-empty: this account sees no channels on the server",
+              file=sys.stderr)
+        return 2
+
+    if args.spaces:
+        # A selection may name a channel by id (what the page saves) or by its
+        # name: ids are case-sensitive, names are not, and either may carry '#'.
+        asked = [item.strip() for item in args.spaces.split(",") if item.strip()]
+
+        def matches(channel: dict, item: str) -> bool:
+            return (channel["key"] == item
+                    or channel["name"].casefold() == item.casefold()
+                    or channel["name"].lstrip("#").casefold() == item.lstrip("#").casefold())
+
+        channels = [channel for channel in channels
+                    if any(matches(channel, item) for item in asked)]
+        unknown = [item for item in asked
+                   if not any(matches(channel, item) for channel in channels)]
+        if unknown:
+            # A channel the account left or a stale saved id is not an error on
+            # its own, but the reader must know why fewer channels arrived.
+            print("warning: not visible to this account: " + ", ".join(unknown),
+                  file=sys.stderr)
+        if not channels:
+            print("error: rc-empty: none of the requested channels are visible to this "
+                  "account", file=sys.stderr)
+            return 2
+
+    if args.list_spaces:
+        for channel in channels:
+            print(f"{channel['key']}\t{channel['name']}")
+        return 0
+
+    kb = Path(args.kb).expanduser()
+    L = kb_layout(kb)
+    print(f"rocketchat: {base} as {identity.get('username') or 'unknown'}", file=sys.stderr)
+    print(f"channels: {len(channels)}", file=sys.stderr)
+    since = str(getattr(args, "since", "") or "").strip()
+    oldest = f"{since}T00:00:00.000Z" if since else ""
+    if since:
+        print(f"since: {since}", file=sys.stderr)
+
+    progress = Progress(bool(getattr(args, "progress", False)))
+    progress.start(sum(max(int(channel.get("messages") or 0), 0) for channel in channels),
+                   channels[0]["name"])
+
+    def pages():
+        for channel in channels:
+            if cancelled():
+                raise PartialStream()
+            day_messages: dict[str, list[dict]] = {}
+            replies: dict[str, list[dict]] = {}
+            roots: dict[str, dict] = {}
+            missing: set[str] = set()
+            for message in rc_history(base, headers, channel, oldest, args.insecure):
+                if cancelled():
+                    raise PartialStream()
+                progress.tick(channel["name"])
+                if not rc_keep(message):
+                    continue
+                mid = str(message.get("_id") or "")
+                tmid = str(message.get("tmid") or "")
+                if tmid and tmid != mid:
+                    # A reply; its thread is built once the root is known.
+                    replies.setdefault(tmid, []).append(message)
+                    missing.add(tmid)
+                elif int(message.get("tcount") or 0) > 0 or message.get("replies"):
+                    roots[mid] = message
+                else:
+                    day_messages.setdefault(rc_day(message), []).append(message)
+            # A thread whose root fell outside the incremental window still needs
+            # its opening message, or the article would start mid-talk.
+            for root_id in sorted(missing - set(roots)):
+                root = rc_message(base, headers, root_id, args.insecure)
+                if root:
+                    roots[root_id] = root
+
+            thread_pages: list[dict] = []
+            by_day: dict[str, list[dict]] = {}
+            for root_id, root in roots.items():
+                found = replies.get(root_id, [])
+                expected = int(root.get("tcount") or 0)
+                if expected > len(found):
+                    # Thread replies the channel history did not return: the
+                    # thread endpoint is the complete view.
+                    try:
+                        fetched = rc_thread_messages(base, headers, root_id, args.insecure)
+                    except RocketChatError:
+                        fetched = []
+                    known = {str(row.get("_id") or "") for row in found}
+                    extra = [row for row in fetched
+                             if str(row.get("_id") or "") not in known
+                             and str(row.get("_id") or "") != root_id]
+                    if extra:
+                        found = sorted([*found, *extra],
+                                       key=lambda row: str(row.get("ts") or ""))
+                        replies[root_id] = found
+                page = rc_thread_page(base, channel, root, found)
+                if page:
+                    thread_pages.append(page)
+                    by_day.setdefault(rc_day(root), []).append(page)
+
+            for day in sorted(day_messages):
+                page = rc_digest_page(base, channel, day, day_messages[day],
+                                      by_day.get(day, []))
+                if page:
+                    yield page
+            for page in thread_pages:
+                yield page
+
+    # The first page is fetched before the writer starts: an empty full run must
+    # be refused while the base is untouched, not after the writer has seen no
+    # page and tombstoned the whole base. A channel is small enough for this
+    # first step to be one history page.
+    stream = pages()
+    try:
+        first = next(stream)
+    except StopIteration:
+        progress.finish()
+        if since:
+            print(f"nothing changed since {since}", file=sys.stderr)
+            _empty_report()
+            return 0
+        print("error: rc-empty: no messages found in the selected channels",
+              file=sys.stderr)
+        return 3
+    except RocketChatError as exc:
+        progress.finish()
+        print(f"error: {exc.code}: {exc.detail}", file=sys.stderr)
+        _rc_rate_report()
+        return 2
+
+    def all_pages():
+        yield first
+        yield from stream
+
+    try:
+        stats = write_pages(
+            kb, L, all_pages(), partial=bool(since),
+            today=dt.date.today().isoformat(), dry_run=args.dry_run,
+            url_of=lambda p: p["url"] or f"rocketchat:{p['id']}",
+            gone_note="Source thread or channel day no longer present in Rocket.Chat.",
+        )
+    except RocketChatError as exc:
+        progress.finish()
+        print(f"error: {exc.code}: {exc.detail}", file=sys.stderr)
+        print("       articles already written are kept", file=sys.stderr)
+        _rc_rate_report()
+        return 2
+    except Exception as exc:  # noqa: BLE001 - the run must report, not vanish
+        progress.finish()
+        traceback.print_exc()
+        print(f"error: the import stopped: {type(exc).__name__}: {exc}", file=sys.stderr)
+        print("       articles already written are kept", file=sys.stderr)
+        _rc_rate_report()
+        return 3
+    progress.finish()
+    if RC_LIMITER.waits:
+        _rc_rate_report()
+    if cancelled():
+        clear_cancel_file()
+        print(f"cancelled: kept what was written ({stats.get('added', 0)} added, "
+              f"{stats.get('changed', 0)} changed)", file=sys.stderr)
+        return 3
+    return 0
+
+
 def cmd_fetch(args) -> int:
     kind = getattr(args, "kind", "confluence")
     if kind == "jira":
         return cmd_fetch_jira(args)
     if kind == "obsidian":
         return cmd_fetch_obsidian(args)
+    if kind == "rocketchat":
+        return cmd_fetch_rocketchat(args)
     return cmd_fetch_confluence(args)
 
 
@@ -4422,29 +5060,32 @@ def main(argv=None) -> int:
     p.set_defaults(func=cmd_inspect)
 
     p = sub.add_parser("fetch", help="import from a REST API or a git repository")
-    p.add_argument("--kind", default="confluence", choices=["confluence", "jira", "obsidian"],
+    p.add_argument("--kind", default="confluence",
+                   choices=["confluence", "jira", "obsidian", "rocketchat"],
                    help="which source to pull (default: confluence)")
     p.add_argument("--url", required=True,
-                   help="base URL (Confluence/Jira) or repository address (Obsidian)")
+                   help="base URL (Confluence/Jira/Rocket.Chat) or repository address (Obsidian)")
     p.add_argument("--jql", default="", help="Jira: extra JQL criteria; the ORDER BY is replaced")
-    p.add_argument("--token", default="", help="Personal Access Token or git token")
+    p.add_argument("--token", default="", help="Personal Access Token, Rocket.Chat auth token or git token")
     p.add_argument("--user", default="",
-                   help="basic auth or git HTTPS user (or OBSIDIAN_GIT_USER)")
+                   help="basic auth or git HTTPS user (or OBSIDIAN_GIT_USER); Rocket.Chat: the user id")
     p.add_argument("--password", default="",
                    help="basic auth or git HTTPS password (or CONFLUENCE_PASSWORD / "
                         "OBSIDIAN_GIT_PASSWORD)")
     p.add_argument("--spaces", default="",
                    help="Confluence: comma-separated space keys (default: all visible); "
-                        "Jira: comma-separated project keys; Obsidian: top-level folders")
+                        "Jira: comma-separated project keys; Obsidian: top-level folders; "
+                        "Rocket.Chat: channel ids or names (default: all visible)")
     p.add_argument("--space-type", default="global", choices=["global", "personal", "all"])
-    p.add_argument("--since", default="", help="only pages or issues changed after this date (YYYY-MM-DD)")
+    p.add_argument("--since", default="", help="only pages, issues or messages changed after this date (YYYY-MM-DD)")
     p.add_argument("--no-attachments", action="store_true", help="skip attachment downloads")
     p.add_argument("--ref", default="", help="Obsidian git: branch or tag (default: repository HEAD)")
     p.add_argument("--path", default="", help="Obsidian git: subfolder of the repository to import")
     p.add_argument("--cancel-file", default="",
                    help="stop when this file appears (the Host's cross-platform stop)")
     p.add_argument("--save-zip", default="", help="keep the generated export archive here")
-    p.add_argument("--list-spaces", action="store_true", help="show visible spaces and exit")
+    p.add_argument("--list-spaces", action="store_true",
+                   help="show visible spaces, projects or channels and exit")
     p.add_argument("--progress", action="store_true",
                    help="print PROGRESS <done>/<total> <space> lines to stderr")
     p.add_argument("--insecure", action="store_true", help="skip TLS verification (self-signed cert)")

@@ -1,6 +1,6 @@
 ---
 name: knowledge-base
-description: "Search and cite the knowledge bases (markdown corpora under ~/.dsh/kb/<id>) before answering questions about internal infrastructure, PostgreSQL/Patroni, networking, hosts, or runbooks. Sources are Confluence (HTML exports or the REST API), Jira (REST API 2 with JQL), and Obsidian vaults (a local folder or a git repository). Also covers importing, exporting and auditing the bases."
+description: "Search and cite the knowledge bases (markdown corpora under ~/.dsh/kb/<id>) before answering questions about internal infrastructure, PostgreSQL/Patroni, networking, hosts, or runbooks. Sources are Confluence (HTML exports or the REST API), Jira (REST API 2 with JQL), Obsidian vaults (a local folder or a git repository), and Rocket.Chat (REST API v1: threads and channel-day digests). Also covers importing, exporting and auditing the bases."
 whenToUse: "The question may be answered by an internal wiki article (infrastructure, databases, deployment procedures, hostnames, ports, limits, runbooks), or the user asks to import, refresh, or review the knowledge base."
 ---
 
@@ -9,8 +9,9 @@ whenToUse: "The question may be answered by an internal wiki article (infrastruc
 Russian translation of this document: [SKILL.ru.md](SKILL.ru.md).
 
 A local markdown corpus built from external sources — Confluence HTML exports or its REST API, Jira
-issues over REST API 2 and a JQL query, and an Obsidian vault (a local folder or a git repository).
-One article per page, issue or note, with provenance and freshness metadata in the frontmatter.
+issues over REST API 2 and a JQL query, an Obsidian vault (a local folder or a git repository), and
+Rocket.Chat channels over REST API v1. One article per page, issue, note, chat thread or channel-day,
+with provenance and freshness metadata in the frontmatter.
 
 - Root: one directory per source, `~/.dsh/kb/<id>` (Windows: `C:\Users\<user>\.dsh\kb\<id>`). `--kb` picks one; without it the engine uses `KB_HOME`, else the registry default, else explains that no base is configured.
 - `INDEX.md` — generated table of contents by space.
@@ -48,7 +49,8 @@ needed to see staleness. Use the CLI below when the plugin is absent, or for mai
    A relative path is resolved against the session workspace, and the base lives outside it, so the
    app would answer "file not found"; the absolute path opens the article in the side panel.
    The tool also prints `source=` — the original page, the Jira issue (`/browse/<KEY>`), the vault
-   file or the repository blob. Include that link too, so the reader can open the source (DSH opens
+   file, the repository blob, or a Rocket.Chat message (`<server>/channel/<name>?msg=…`, or `/group/<name>` for a private group). Include
+   that link too, so the reader can open the source (DSH opens
    chat links where Settings → General → "Open chat links in" says: the in-app sidebar or the default
    browser).
 
@@ -94,9 +96,14 @@ Or pull straight from the Confluence REST API (Server/Data Center), all visible 
 pwsh -File <skill>/scripts/kb.ps1 fetch --url https://confluence.example --space-type all
 ```
 
-The token is read from `CONFLUENCE_TOKEN` (or `JIRA_TOKEN` / `OBSIDIAN_GIT_TOKEN` below); keep it
-there rather than on the command line, where a process list, shell history and the agent's own tool
-call keep it.
+The token is read from `CONFLUENCE_TOKEN` (or `JIRA_TOKEN` / `OBSIDIAN_GIT_TOKEN` /
+`ROCKETCHAT_TOKEN` below); keep it there rather than on the command line, where a process list, shell
+history and the agent's own tool call keep it. A Rocket.Chat user id is not a secret and travels as
+`--user` (or `ROCKETCHAT_USER_ID`).
+
+An internal server whose certificate has expired or is self-signed needs `--insecure` on
+`fetch`; the settings page stores the same switch per source. The certificate is then not
+verified — use it only for a host you trust, and renew the certificate when you can.
 
 A Confluence **Server** that does not support personal access tokens ignores
 `Authorization: Bearer` and answers as an anonymous user with an empty space list. Use Basic
@@ -192,8 +199,45 @@ DSH settings page parses exactly those formats; keep them stable.
 
 With the plugin installed, Settings → Knowledge base drives the same engine: it stores the
 source (server URL + token, an export path, a vault folder or a repository with its ref and optional
-subfolder), the selected spaces, and the schedule, shows live progress with a Stop button, and
-records each run in the Automation tasks page.
+subfolder, or a chat server with its user id and channels), the selected spaces, and the schedule,
+shows live progress with a Stop button, and records each run in the Automation tasks page.
+
+### Rocket.Chat
+
+Rocket.Chat comes from the same `fetch` with `--kind rocketchat`: `--url` is the server address,
+`--user` the id of the account that owns the token, and `--token` the personal access token. The
+token may also come from `ROCKETCHAT_TOKEN`, the user id from `ROCKETCHAT_USER_ID`. The pair travels
+in `X-Auth-Token` / `X-User-Id`; there is no basic-auth mode.
+
+```
+pwsh -File <skill>/scripts/kb.ps1 fetch --kind rocketchat --url https://chat.example \
+    --spaces ops,dba-team
+
+pwsh -File <skill>/scripts/kb.ps1 fetch --kind rocketchat --url https://chat.example --list-spaces
+```
+
+Without `--spaces` every public channel and every private group the account belongs to is read.
+`--list-spaces` prints `<room id>\t#<name>` one per line and exits; `--spaces` takes room ids or
+channel names, with or without `#` — ids are case-sensitive, names are not.
+
+A thread becomes an article: the id is the opening message `_id`, the title its first line minus
+markup, the body the opening message plus every reply. The messages that started no thread become
+one digest per channel and **UTC** day, id `<roomId>-<YYYY-MM-DD>`, with a `Threads` section linking
+the threads started that day. The space is `#<channel>`, `source_url` is
+`<server>/channel/<name>?msg=<message id>` (`/group/<name>` for a private group), and `source_updated` is the last reply for a thread and
+the day for a digest.
+
+`--since YYYY-MM-DD` is an incremental pass: it becomes the history's `oldest` bound, reads only
+what was posted since, and never tombstones; an empty window is a success. An empty **full** run is
+refused (`rc-empty`) so one wrong selection cannot empty the base, and a full run narrowed to fewer
+channels tombstones the articles of the channels that are no longer selected. Failures carry
+`rc-auth` (a wrong user id or a revoked token), `rc-http` and `rc-empty`.
+
+Messages keep their markdown; each one is a `### <time> · <author> (@username)` block, and
+join/leave/archive events are dropped. Uploaded files and rich attachments are **not** downloaded:
+they stay links to the server, so the base holds no chat files and the original is one click away.
+One channel is read into memory before its threads and days are written, so a channel of hundreds of
+thousands of messages needs memory proportional to it.
 
 ### Moving a base to another machine
 
@@ -204,8 +248,8 @@ pwsh -File <skill>/scripts/kb.ps1 --kb <dest> unpack --archive base.zip --json
 ```
 
 The archive holds the articles, `MANIFEST.jsonl`, `kb.sqlite`, attachments and a
-`knowledge-base.json` with the source name, kind, origin (base URL, vault folder or repository),
-spaces and schedule. It never holds credentials. Archives with the earlier `confluence-kb.json` /
+`knowledge-base.json` with the source name, kind, origin (base URL, vault folder or repository, and
+a chat source's user id and channels), spaces and schedule. It never holds credentials. Archives with the earlier `confluence-kb.json` /
 `dsh-confluence-kb-base` marker still open. `pack --progress` prints `PACK <done>/<total>`.
 `unpack --check` validates without writing; a restored base keeps updating from the
 same origin with whatever credentials the new machine stores. The settings page does both
@@ -222,7 +266,12 @@ Reviewing an article after a check:
 
 - Attachments (diagrams, PDFs, ini files) live in `attachments/<pageId>/` — `attachments/<KEY>/` for
   a Jira issue, `attachments/<note token>/` for an Obsidian note — as files, not as indexed text;
-  open them by path when an article references them.
+  open them by path when an article references them. A chat import downloads nothing: uploaded files
+  and rich attachments stay links to the server.
+- A chat channel-day is a UTC day, not the reader's local day; near midnight a message can belong to
+  the neighbouring digest.
+- One chat channel is read into memory before its articles are written: a very large channel needs
+  memory proportional to it, and that is the practical limit of a chat import.
 - An Obsidian `[[link]]` that did not resolve to a note in the same import stays exactly as written;
   do not treat it as a link to an article of the base.
 - Macros with no exported preview (Jira, drawio source, include) appear as placeholders such as

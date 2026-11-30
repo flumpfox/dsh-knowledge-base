@@ -157,6 +157,38 @@ test('a kind is kept, Jira is always an API source, and the kind freezes with da
   })), false)
 })
 
+test('a Rocket.Chat source is a server source with one auth mode and a public user id', () => {
+  const chat = normalizeSource({
+    ...blankSource('chat', 'Team chat'),
+    type: 'rocketchat',
+    source: 'file',
+    auth: 'basic',
+    userId: 'u_alice',
+    baseUrl: 'https://chat.example.local',
+    spaces: ['ROOMops0000000001'],
+    spacesAll: false,
+  })
+  assert.equal(chat.type, 'rocketchat')
+  assert.equal(chat.source, 'api', 'a chat is read from its server, never from an archive')
+  assert.equal(chat.auth, 'bearer', 'there is no basic mode to drift into')
+  assert.equal(chat.userId, 'u_alice')
+  assert.deepEqual(chat.spaces, ['ROOMops0000000001'])
+
+  // The id is a plain string in storage even when a page or a hand-edited file
+  // sent a number.
+  assert.equal(normalizeSource({ ...blankSource('x', 'X'), type: 'rocketchat', userId: 42 }).userId, '42')
+  // An unknown kind still falls back instead of reaching the engine.
+  assert.equal(normalizeSource({ ...blankSource('y', 'Y'), type: 'slack' }).type, 'confluence')
+})
+
+test('a source remembers whether it ignores the TLS certificate', () => {
+  const open = normalizeSource({ ...blankSource('a', 'A'), insecure: true })
+  assert.equal(open.insecure, true)
+  assert.equal(normalizeSource({ ...blankSource('b', 'B') }).insecure, false)
+  // A hand-edited registry stores it as text; a truthy value still means on.
+  assert.equal(normalizeSource({ ...blankSource('c', 'C'), insecure: 'yes' }).insecure, true)
+})
+
 test('an existing registry with no sources stays empty', () => {
   // A user may delete every source; the file must not resurrect a default one.
   const empty = normalizeRegistry({ version: 2, defaultId: '', sources: [], workspaces: {} },

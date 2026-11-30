@@ -67,6 +67,7 @@ jobs:
           plugin/tests/registry.test.js
           plugin/tests/boot.test.js
           plugin/tests/routes.test.js
+          plugin/tests/search.test.js
 
   secrets:
     name: secret scan
