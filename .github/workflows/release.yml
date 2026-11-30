@@ -58,7 +58,10 @@ jobs:
           # guaranteed on every runner image.
           (cd skill && python -m zipfile -c ../release/skill.zip SKILL.md SKILL.ru.md scripts)
           (cd release && sha256sum "dsh-knowledge-base-$version.tgz" skill.zip > SHA256SUMS)
-          awk -v v="## $version " 'index($0, v) == 1 { on = 1; next } on && /^## / { exit } on' CHANGELOG.md > release/NOTES.md
+          # The body starts with its own version heading: the first rule prints the
+          # matching line instead of skipping it, and the stop rule ignores it so
+          # only the next `## ` section ends the excerpt.
+          awk -v v="## $version " 'index($0, v) == 1 { on = 1 } on && /^## / && index($0, v) != 1 { exit } on' CHANGELOG.md > release/NOTES.md
           test -s release/NOTES.md
           ls -la release
 
