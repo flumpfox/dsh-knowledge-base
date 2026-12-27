@@ -1512,12 +1512,22 @@ function workspaceList(ctx, registry) {
   } catch {
     rows = []
   }
-  return rows.map(workspace => ({
-    id: String(workspace.id),
-    title: String(workspace.title || workspace.path || workspace.id),
-    path: String(workspace.path || ''),
-    sources: registry.workspaces?.[String(workspace.id)] || [],
-  }))
+  return rows.map(workspace => {
+    // DSH 0.4: a workspace owns an environment; its main directory is the
+    // first resource of the default environment, not `workspace.path`.
+    let directory = ''
+    try {
+      directory = workspaces?.environments?.mainDirectory?.(workspace.defaultEnvironmentId) || ''
+    } catch {
+      directory = ''
+    }
+    return {
+      id: String(workspace.id),
+      title: String(workspace.title || directory || workspace.id),
+      path: String(directory),
+      sources: registry.workspaces?.[String(workspace.id)] || [],
+    }
+  })
 }
 
 // ---------------------------------------------------------------------------

@@ -71,7 +71,7 @@ except Exception:
 # constants
 # --------------------------------------------------------------------------
 
-VERSION = "1.4.2"
+VERSION = "1.5.0"
 
 VOID = {
     "area", "base", "br", "col", "embed", "hr", "img", "input", "link",
@@ -5145,4 +5145,3 @@ def main(argv=None) -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
-

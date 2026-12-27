@@ -140,6 +140,24 @@ changes: the base format, the registry file, the archive markers and the index l
 2. Install the 1.4.2 bundle and restart the app if the bundle is copied rather than linked. Run the
    import again: already written articles are unchanged, and the run continues from the same place.
 
+## From 1.4.2 to 1.5.0
+
+1.5.0 moves the plugin to DSH 0.4.0-rc.1: `engines.dsh` is now `^0.4.0-rc.1`, and Node must be
+24.22.3 or newer. DSH 0.2.x and 0.3.x are no longer accepted. Nothing about existing data changes:
+the base format, the registry file, the credential keys, the archive markers, the search index
+layout and the engine arguments are the same as in 1.4.2.
+
+1. Upgrade DSH Desktop to 0.4.0-rc.1 first. The plugin is refused on older DSH versions.
+2. Sync the engine: `npm run check-skill -- --sync`, or unpack the new `skill.zip` into
+   `%USERPROFILE%\.dsh\skills\knowledge-base\`. The engine version is bumped to 1.5.0 to match the
+   release; its arguments did not change.
+3. Install the 1.5.0 bundle and restart the app if the bundle is copied rather than linked.
+4. Open Settings → Knowledge base: workspace source sets keep working. The plugin now reads a
+   workspace's main directory from its default environment, because DSH 0.4 removed
+   `Workspace.path`; no data has to be recreated.
+
+If you need to stay on DSH 0.2.x or 0.3.x, stay on plugin 1.4.2.
+
 ## From an earlier 1.x release
 
 Pull the repository, run `npm test` and `npm run pack`, install the new bundle and restart the app

@@ -3,6 +3,15 @@
 Public releases start here. Earlier 2.x iterations were private pre-public builds and are not part
 of this history (their notes live in the private repository).
 
+## 1.5.0 — 2026-12-27
+
+### Changed
+
+- **DSH 0.4.0-rc.1 support.** The plugin now requires DSH `^0.4.0-rc.1` and Node `>=24.22.3`.
+  A workspace's directory is read from its default environment
+  (`workspaceRegistry.environments.mainDirectory`), because `Workspace.path` was removed in
+  DSH 0.4.0-alpha.1.
+
 ## 1.4.2 — 2026-11-30
 
 ### Fixed

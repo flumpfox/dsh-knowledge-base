@@ -5,11 +5,11 @@ running it against a live profile.
 
 ## Environment
 
-- DSH Desktop `0.2.2-rc.x`; the Host plugin runs inside the app, so the Electron/Node versions come
-  from DSH (tested: Electron 44.7, Node 24.21).
+- DSH Desktop `0.4.0-rc.1`; the Host plugin runs inside the app, so the Electron/Node versions come
+  from DSH (tested: Electron 44.11.5, Node 24.22.3).
 - Python 3 for the engine. The plugin prefers the runtime bundled with DSH, then `python3`/`python`.
   `KB_PYTHON` overrides the choice for tests and for the plugin.
-- Node 22.5+ is required by the tools (`node:sqlite`); the desktop app provides it.
+- Node 24.22.3+ is required by the tools (`node:sqlite`); the desktop app provides it.
 - Windows, macOS and Linux are supported by the scripts; Windows 10/11 is the tested platform.
 
 ## Repository layout

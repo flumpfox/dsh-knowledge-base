@@ -802,14 +802,16 @@ test('a second source gets its own base and never touches the first', async () =
 
 test('the default source and per-workspace sets are stored', async () => {
   const workspaces = [
-    { id: 'ws-docs', title: 'Documentation', path: 'C:\\work\\docs' },
-    { id: 'ws-ops', title: 'Operations', path: 'C:\\work\\ops' },
+    { id: 'ws-docs', title: 'Documentation', defaultEnvironmentId: 'env-docs' },
+    { id: 'ws-ops', title: 'Operations', defaultEnvironmentId: 'env-ops' },
   ]
+  const directories = { 'env-docs': 'C:\\work\\docs', 'env-ops': 'C:\\work\\ops' }
   await withHome('workspaces', async () => {
     const plugin = await boot({
       workspaces: {
         list: () => workspaces,
-        resolveByPath: async path => workspaces.find(row => row.path === path),
+        environments: { mainDirectory: id => directories[id] || '' },
+        resolveByPath: async path => workspaces.find(row => directories[row.defaultEnvironmentId] === path),
       },
     })
     try {

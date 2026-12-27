@@ -11,7 +11,7 @@ body:
     id: dsh
     attributes:
       label: DSH Desktop version
-      description: The version shown in About, e.g. 0.2.2-rc.5
+      description: The version shown in About, e.g. 0.4.0-rc.1
     validations:
       required: true
   - type: dropdown

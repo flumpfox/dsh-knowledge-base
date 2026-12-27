@@ -63,5 +63,5 @@
   <text x="724" y="500" fill="#e2e8f0" font-family="Segoe UI, Arial, sans-serif" font-size="17" font-weight="600">every fact carries provenance</text>
   <text x="724" y="524" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="14">last-modified date · status · review flags</text>
 
-  <text x="80" y="590" fill="#64748b" font-family="Segoe UI, Arial, sans-serif" font-size="15">MIT · DSH ≥ 0.2.2-rc.1 · Confluence 8.5.22, Jira 9.12.33 and Rocket.Chat 8.9 tested · Obsidian supported</text>
+  <text x="80" y="590" fill="#64748b" font-family="Segoe UI, Arial, sans-serif" font-size="15">MIT · DSH ≥ 0.4.0-rc.1 · Confluence 8.5.22, Jira 9.12.33 and Rocket.Chat 8.9 tested · Obsidian supported</text>
 </svg>

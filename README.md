@@ -8,8 +8,8 @@ over REST API v1, where a thread becomes an article and the messages that starte
 digest per channel and day.
 
 ![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)
-![Version](https://img.shields.io/badge/version-1.4.2-blue.svg)
-![DSH](https://img.shields.io/badge/DSH-0.2.2--rc.x-orange.svg)
+![Version](https://img.shields.io/badge/version-1.5.0-blue.svg)
+![DSH](https://img.shields.io/badge/DSH-0.4.0--rc.1-orange.svg)
 ![CI](https://github.com/flumpfox/dsh-knowledge-base/actions/workflows/ci.yml/badge.svg)
 
 Russian version: [README.ru.md](README.ru.md).
@@ -70,9 +70,9 @@ Russian version: [README.ru.md](README.ru.md).
 
 ## Requirements
 
-- DSH Desktop `0.2.2-rc.x` (tested with `0.2.2-rc.5`).
+- DSH Desktop `0.4.0-rc.1` (tested with `0.4.0-rc.1`).
 - Python 3 for the engine; the plugin uses the runtime bundled with DSH when present.
-- Node 22.5+ with `node:sqlite` and FTS5 — the desktop app provides it.
+- Node 24.22.3+ with `node:sqlite` and FTS5 — the desktop app provides it.
 - Confluence Server `8.5.22` was tested; Data Center is expected to work but was not verified on a
   live instance; Confluence Cloud is not supported.
 - Jira Server / Data Center REST API 2 with a personal access token or a user and password; the
@@ -120,7 +120,7 @@ with `set_bundle`; the linked code reloads without a restart, client changes nee
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — components and data flow.
 - [docs/DECISIONS.md](docs/DECISIONS.md) — why the design is what it is.
 - [docs/FAQ.md](docs/FAQ.md) — the questions that come up in practice.
-- [docs/UPGRADING.md](docs/UPGRADING.md) — moving an installation to 1.4.0.
+- [docs/UPGRADING.md](docs/UPGRADING.md) — moving an installation to 1.5.0.
 - [CHANGELOG.md](CHANGELOG.md) — what changed per release.
 
 ## Scope and limitations

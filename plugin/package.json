@@ -1,6 +1,6 @@
 {
   "name": "@flumpfox/dsh-knowledge-base",
-  "version": "1.4.2",
+  "version": "1.5.0",
   "private": true,
   "type": "module",
   "description": "Builds local knowledge bases for the DSH agent from external knowledge sources. Confluence Server / Data Center (REST API or an HTML export), Jira Server / Data Center (REST API 2 with JQL), Obsidian vaults (a local folder or a git repository) and Rocket.Chat channels (threads and per-day digests) are supported. Per-source bases, workspace source sets, scheduled imports, and search/read/review/health tools with provenance.",
@@ -47,10 +47,10 @@
     "test": "node --test tests/core.test.js tests/registry.test.js tests/boot.test.js tests/routes.test.js tests/search.test.js"
   },
   "peerDependencies": {
-    "@deepseek-ai/dsh-tools": ">=0.2.2-rc.1 <0.3.0"
+    "@deepseek-ai/dsh-tools": "^0.4.0-rc.1"
   },
   "engines": {
-    "node": ">=22.5.0",
-    "dsh": ">=0.2.2-rc.1 <0.3.0"
+    "node": ">=24.22.3",
+    "dsh": "^0.4.0-rc.1"
   }
 }

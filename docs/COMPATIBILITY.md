@@ -75,9 +75,9 @@ live limit is a property of the workspace's own settings.
 
 | Component | Tested | Requirement |
 |---|---|---|
-| DSH Desktop | 0.2.2-rc.5 (also rc.3 earlier) | `>=0.2.2-rc.1 <0.3.0` |
-| Electron | 44.7 | bundled with DSH |
-| Node | 24.21.0 | `>=22.5.0` (`node:sqlite`) |
+| DSH Desktop | 0.4.0-rc.1 | `^0.4.0-rc.1` |
+| Electron | 44.11.5 | bundled with DSH |
+| Node | 24.22.3 | `>=24.22.3` (`node:sqlite`) |
 | Python | 3.12.14 (DSH runtime) | 3.12 tested; older versions are checked in CI |
 | Operating system | Windows 10/11 x64 for the app; Ubuntu 24.04/22.04 for the engine and plugin suites in CI | Windows tested; Linux is exercised by the engine and plugin suites in CI; macOS expected, not verified |
 

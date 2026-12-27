@@ -1,11 +1,14 @@
 {
   "name": "dsh-knowledge-base-workspace",
-  "version": "1.4.2",
+  "version": "1.5.0",
   "private": true,
   "type": "module",
   "description": "Repository scripts for dsh-knowledge-base: tests, packaging and the pre-publication secret check.",
   "license": "MIT",
   "author": "Maxim Minko <flumpfox@gmail.com>",
+  "engines": {
+    "node": ">=24.22.3"
+  },
   "scripts": {
     "test": "node tools/run-tests.mjs",
     "test:engine": "node tools/run-tests.mjs --engine",

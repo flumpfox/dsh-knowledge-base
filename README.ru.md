@@ -7,8 +7,8 @@ git-репозиторий, с frontmatter, `[[вики-ссылками]]` и �
 REST API v1, где тред становится статьёй, а сообщения вне тредов — дайджестом на канал и день.
 
 ![Лицензия: MIT](https://img.shields.io/badge/license-MIT-green.svg)
-![Версия](https://img.shields.io/badge/version-1.4.2-blue.svg)
-![DSH](https://img.shields.io/badge/DSH-0.2.2--rc.x-orange.svg)
+![Версия](https://img.shields.io/badge/version-1.5.0-blue.svg)
+![DSH](https://img.shields.io/badge/DSH-0.4.0--rc.1-orange.svg)
 ![CI](https://github.com/flumpfox/dsh-knowledge-base/actions/workflows/ci.yml/badge.svg)
 
 English version: [README.md](README.md).
@@ -72,9 +72,9 @@ English version: [README.md](README.md).
 
 ## Требования
 
-- DSH Desktop `0.2.2-rc.x` (проверено на `0.2.2-rc.5`).
+- DSH Desktop `0.4.0-rc.1` (проверено на `0.4.0-rc.1`).
 - Python 3 для движка; плагин берёт встроенный в DSH runtime, если он есть.
-- Node 22.5+ с `node:sqlite` и FTS5 — приложение предоставляет его.
+- Node 24.22.3+ с `node:sqlite` и FTS5 — приложение предоставляет его.
 - Confluence Server `8.5.22` проверен; Data Center должен работать, но на живом экземпляре не
   проверялся; Confluence Cloud не поддерживается.
 - Jira Server / Data Center, REST API 2 с Personal Access Token или логином и паролем: загрузчик
@@ -124,7 +124,7 @@ npm run check-secrets    # проверка дерева и пакета пер�
 - [docs/ARCHITECTURE.ru.md](docs/ARCHITECTURE.ru.md) — компоненты и потоки данных.
 - [docs/DECISIONS.ru.md](docs/DECISIONS.ru.md) — почему устройство именно такое.
 - [docs/FAQ.ru.md](docs/FAQ.ru.md) — вопросы, которые возникают на практике.
-- [docs/UPGRADING.ru.md](docs/UPGRADING.ru.md) — переход установки на 1.4.0.
+- [docs/UPGRADING.ru.md](docs/UPGRADING.ru.md) — переход установки на 1.5.0.
 - [CHANGELOG.ru.md](CHANGELOG.ru.md) — что изменилось от релиза к релизу.
 
 ## Область и ограничения

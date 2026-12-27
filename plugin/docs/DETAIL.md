@@ -60,7 +60,7 @@ counts the entries, and names an index whose layout predates the vocabulary:
 
 ## Settings → Knowledge base
 
-The section sits after Plugins. The **source kind** comes first — Confluence, Jira, Obsidian or
+The section is a Settings entry (order 20). The **source kind** comes first — Confluence, Jira, Obsidian or
 Rocket.Chat: one base holds the articles of one system, because a page id, an issue key, a note path
 and a chat id share one index, one file-name pattern and one tombstone rule. The kind is frozen as
 soon as the source has completed an import; "Clear base" lifts that, exactly as it lifts the frozen
@@ -337,6 +337,8 @@ default source and keeps its base directory, so articles, manifest and index sta
 
 ## Requirements
 
+- DSH Desktop `0.4.0-rc.1` (the plugin declares `engines.dsh` `^0.4.0-rc.1`) and Node `24.22.3`
+  or newer.
 - One knowledge base directory per source (`~/.dsh/kb/<id>`; `$KB_HOME` picks the default base
   for the engine), each containing `kb.sqlite` and the article
   files. Create one with `kb.py import --zip …`, `kb.py fetch --url …`,
